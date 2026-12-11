@@ -193,6 +193,8 @@ defmodule CrescendoCore.Runtime.ProcessControl do
       |> Enum.filter(&(String.starts_with?(&1, "RELEASE_") or &1 in @sanitized_otp_vars))
       |> Enum.map(&{String.to_charlist(&1), false})
 
+    cleaned_path = sanitize_path()
+
     custom =
       case env do
         nil ->
@@ -205,7 +207,25 @@ defmodule CrescendoCore.Runtime.ProcessControl do
           end)
       end
 
-    [{:env, sanitized ++ custom} | opts]
+    [{:env, sanitized ++ cleaned_path ++ custom} | opts]
+  end
+
+  defp sanitize_path do
+    case {System.get_env("RELEASE_ROOT"), System.get_env("PATH")} do
+      {root, path} when is_binary(root) and root != "" and is_binary(path) ->
+        sep = if platform() == :windows, do: ";", else: ":"
+
+        cleaned =
+          path
+          |> String.split(sep, trim: true)
+          |> Enum.reject(&String.starts_with?(&1, root))
+          |> Enum.join(sep)
+
+        [{~c"PATH", String.to_charlist(cleaned)}]
+
+      _ ->
+        []
+    end
   end
 
   defp os_pid(port) do

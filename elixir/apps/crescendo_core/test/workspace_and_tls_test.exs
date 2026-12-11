@@ -30,9 +30,22 @@ defmodule CrescendoCore.WorkspaceAndTLSTest do
     refute File.exists?(ws)
   end
 
-  test "ProcessControl handles command timeouts cleanly" do
+  test "ProcessControl handles command timeouts and sanitizes RELEASE_ROOT from child PATH" do
     assert {:error, :timeout} = ProcessControl.run_shell("sleep 5", timeout_ms: 150)
     assert {:ok, {"hello\n", 0}} = ProcessControl.run_shell("echo hello", timeout_ms: 5_000)
+
+    old_root = System.get_env("RELEASE_ROOT")
+    old_path = System.get_env("PATH")
+
+    try do
+      System.put_env("RELEASE_ROOT", "/opt/fake-release")
+      System.put_env("PATH", "/opt/fake-release/erts-16/bin:/opt/fake-release/bin:" <> (old_path || ""))
+      assert {:ok, {out, 0}} = ProcessControl.run_shell("echo \"$PATH|$RELEASE_ROOT\"", timeout_ms: 5_000)
+      refute String.contains?(out, "/opt/fake-release")
+    after
+      if old_root, do: System.put_env("RELEASE_ROOT", old_root), else: System.delete_env("RELEASE_ROOT")
+      if old_path, do: System.put_env("PATH", old_path)
+    end
   end
 
   test "Cluster.TLS generates CA, server cert, client cert, CN extraction, and worker bundle", %{tmp: tmp} do
