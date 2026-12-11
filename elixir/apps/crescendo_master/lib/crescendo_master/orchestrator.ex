@@ -450,7 +450,12 @@ defmodule CrescendoMaster.Orchestrator do
     workspace = payload["workspace"]
     structured = payload["structured_output"] || %{}
     local_mode? = get_in(project.config_json || %{}, ["delivery_mode"]) == "local_branch"
-    next_meta = Map.put(item.metadata || %{}, "workspace", workspace)
+    summary_excerpt = payload["text"] |> to_string() |> String.trim() |> String.slice(-4_000, 4_000)
+
+    next_meta =
+      (item.metadata || %{})
+      |> Map.put("workspace", workspace)
+      |> Map.put("last_delivery_summary", summary_excerpt)
 
     if local_mode? do
       head_sha = structured["pr_head_sha"] || read_workspace_head_sha(workspace)
@@ -516,12 +521,20 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp ensure_branch_pushed(item, workspace) do
     if is_binary(workspace) and File.dir?(workspace) and is_binary(item.branch_name) do
-      _ =
-        ProcessControl.run("git", ["push", "-u", "origin", "HEAD:refs/heads/#{item.branch_name}"],
-          cd: workspace,
-          timeout_ms: 60_000,
-          stdin: :null
-        )
+      refspec = "HEAD:refs/heads/#{item.branch_name}"
+
+      case ProcessControl.run("git", ["push", "-u", "origin", refspec], cd: workspace, timeout_ms: 60_000, stdin: :null) do
+        {:ok, {_, 0}} ->
+          :ok
+
+        _ ->
+          _ =
+            ProcessControl.run("git", ["push", "--force-with-lease", "-u", "origin", refspec],
+              cd: workspace,
+              timeout_ms: 60_000,
+              stdin: :null
+            )
+      end
     end
 
     :ok
@@ -857,27 +870,42 @@ defmodule CrescendoMaster.Orchestrator do
   end
 
   defp fetch_diff_for_review(project, item) do
-    cond do
-      item.pr_number != nil ->
-        case GitHubPR.pr_diff(project.repo_slug, item.pr_number) do
-          {:ok, diff} -> diff
+    fetch_pr_diff(project.repo_slug, item.pr_number) ||
+      fetch_local_diff(get_in(item.metadata || %{}, ["workspace"]), project.default_branch || "main", item.branch_name)
+  end
+
+  defp fetch_pr_diff(_repo, nil), do: nil
+
+  defp fetch_pr_diff(repo_slug, pr_number) do
+    case GitHubPR.pr_diff(repo_slug, pr_number) do
+      {:ok, diff} when is_binary(diff) and diff != "" -> diff
+      _ -> nil
+    end
+  end
+
+  defp fetch_local_diff(ws, base, branch_name) when is_binary(ws) do
+    if File.dir?(ws) do
+      base_ref = resolve_diff_base_ref(ws, base)
+      log_header = git_commit_provenance(ws, base_ref, branch_name)
+
+      diff =
+        case ProcessControl.run("git", ["diff", "#{base_ref}...HEAD"], cd: ws, timeout_ms: 15_000, retain_head_bytes: 200_000) do
+          {:ok, {d, 0}} -> d
           _ -> ""
         end
 
-      ws = get_in(item.metadata || %{}, ["workspace"]) ->
-        base = project.default_branch || "main"
-        log_header = git_commit_provenance(ws, base, item.branch_name)
+      log_header <> "\n" <> diff
+    else
+      ""
+    end
+  end
 
-        diff =
-          case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, retain_head_bytes: 200_000) do
-            {:ok, {d, 0}} -> d
-            _ -> ""
-          end
+  defp fetch_local_diff(_, _, _), do: ""
 
-        log_header <> "\n" <> diff
-
-      true ->
-        ""
+  defp resolve_diff_base_ref(ws, base) do
+    case ProcessControl.run("git", ["rev-parse", "--verify", "origin/#{base}"], cd: ws, timeout_ms: 5_000, stdin: :null) do
+      {:ok, {_, 0}} -> "origin/#{base}"
+      _ -> base
     end
   end
 

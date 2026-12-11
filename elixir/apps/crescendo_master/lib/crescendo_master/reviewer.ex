@@ -60,6 +60,7 @@ defmodule CrescendoMaster.Reviewer do
 
   defp build_review_prompt(%WorkItem{} = item, matrix_res, diff_text) do
     matrix_md = if matrix_res && matrix_res.results != [], do: FanOut.format_markdown(matrix_res), else: "No OS matrix configured."
+    delivery_summary = get_in(item.metadata || %{}, ["last_delivery_summary"]) || "(not recorded)"
 
     """
     You are an independent cross-provider code reviewer for Crescendo v2.
@@ -67,8 +68,8 @@ defmodule CrescendoMaster.Reviewer do
     Reply ONLY with JSON matching the schema: {"verdict":"approve"|"request_changes"|"block","summary":"...","blocking_issues":[],"suggestions":[]}.
 
     ## Reviewer Execution Budget (STRICT)
-    - Do NOT run shell, `cargo`, `mix`, build, lint, or test commands. The Cross-Platform Verification Matrix below already executed the verification suite; treat its reported results as the authoritative CI evidence.
-    - Review directly from the supplied diff, acceptance criteria, and verification matrix. Only perform at most 3 targeted read-only file reads if a diff hunk needs surrounding context, then emit your JSON verdict immediately.
+    - Do NOT run shell, `cargo`, `mix`, build, lint, or test commands. The Cross-Platform Verification Matrix and Delivery Agent Report below contain the executed CI and focused test evidence.
+    - Review directly from the supplied diff, acceptance criteria, delivery report, and verification matrix. Only perform at most 3 targeted read-only file reads if a diff hunk needs surrounding context, then emit your JSON verdict immediately.
 
     ## Work Item: #{item.key} — #{item.title}
     Author: #{item.author_provider || "unknown"} / #{item.author_model || "unknown"}
@@ -81,6 +82,9 @@ defmodule CrescendoMaster.Reviewer do
 
     ## Cross-Platform Verification Matrix
     #{matrix_md}
+
+    ## Delivery Agent Report (focused tests & summary)
+    #{String.slice(to_string(delivery_summary), 0, 4_000)}
 
     ## Diff (truncated to 40KB)
     ```diff
