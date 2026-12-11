@@ -12,7 +12,7 @@ defmodule CrescendoMaster.AutopilotRunner do
 
   require Logger
 
-  alias CrescendoCore.Runtime.Provider
+  alias CrescendoCore.Runtime.{ProcessControl, Provider}
   alias CrescendoMaster.{Autopilot, Board, GitHubPR, QuotaProbe}
   alias CrescendoMaster.Routing.Resolver
   alias CrescendoMaster.Schema.Project
@@ -111,7 +111,9 @@ defmodule CrescendoMaster.AutopilotRunner do
         {:error, {:unexpected_autopilot_output, other}}
 
       {:error, reason} ->
-        _ = write_last_run(state_root, project.id, DateTime.utc_now())
+        # Short 5-minute retry backoff instead of waiting the full autopilot interval on transient failures
+        retry_ts = DateTime.add(DateTime.utc_now(), -(cfg.every_seconds - 300), :second)
+        _ = write_last_run(state_root, project.id, retry_ts)
         {:error, reason}
     end
   end
@@ -207,15 +209,15 @@ defmodule CrescendoMaster.AutopilotRunner do
   defp build_research_prompt(%Project{} = project, workspace, cfg, existing_items, open_prs) do
     autopilot_dir = Path.join(workspace, ".crescendo/autopilot")
 
-    {guidelines, task_focus} =
+    task_focus =
       case Autopilot.load_dir(autopilot_dir) do
-        {:ok, %{guidelines: g, tasks: tasks}} ->
-          focus = Enum.map_join(tasks, "\n", &"- #{&1.name}: #{&1.focus}")
-          {String.slice(g, 0, 4_000), focus}
-
-        _ ->
-          {"", ""}
+        {:ok, %{tasks: tasks}} -> Enum.map_join(tasks, "\n", &"- #{&1.name}: #{&1.focus}")
+        _ -> ""
       end
+
+    recent_commits = read_recent_commits(workspace)
+    charter_excerpt = read_file_excerpt(Path.join(workspace, "docs/charter.md"), 3_500)
+    report_card_excerpt = read_file_excerpt(Path.join(workspace, "docs/project-report-card.md"), 3_500)
 
     existing_md =
       existing_items
@@ -230,11 +232,12 @@ defmodule CrescendoMaster.AutopilotRunner do
     """
     You are the Crescendo v2 Autonomous Research & Scorecard Agent for project `#{project.name}` (`#{project.repo_slug}`, default branch `#{project.default_branch}`).
 
-    ## Important Crescendo v2 Rules
-    - You are running in READ-ONLY research mode. Do NOT edit files, do NOT run git push, and do NOT create GitHub Issues or labels.
-    - Crescendo v2 owns work intake natively via its SQLite board; your JSON proposals will be filed directly as `WorkItem`s and delivered as GitHub Pull Requests.
-    - Inspect the repository's `AGENTS.md`, `docs/charter.md`, recent `git log -n 15 --oneline`, and relevant source/docs to identify concrete, high-value, self-contained improvements.
-    - Select at most #{cfg.max_proposals_per_run} bounded, well-scoped engineering tasks that a single delivery agent can implement cleanly, test on Linux (without requiring unavailable external hardware or human visual sign-off unless explicitly verified via code/tests), and land as a clean GitHub PR.
+    ## Strict Budget & Crescendo v2 Rules
+    - You are running in READ-ONLY research mode. Do NOT edit files, do NOT run `cargo`/builds, do NOT spawn subagents, and do NOT create GitHub Issues or labels.
+    - Stay fast and bounded: make at most 6 focused file reads/greps and return your JSON within 90 seconds.
+    - Do NOT read legacy Symphony v1 runbooks (`WORKFLOW.md`, `docs/development/symphony.md`, `docs/development/validation.md`, `.crescendo/autopilot/tasks/scorecard.md`); Crescendo v2 handles intake, verification, and PR review natively.
+    - Select at most #{cfg.max_proposals_per_run} concrete, well-scoped, high-value engineering tasks verified directly in current source files that a single delivery agent can implement cleanly, test with focused `cargo test` / `cargo xtask ci worker` on Linux, and open as a clean GitHub PR.
+    - Prefer concrete defects, bottlenecks, missing tests, diagnostics, compiler/tooling speedups, or bounded engine/Sandbox improvements grounded in actual file paths and symbols you read.
     - NEVER duplicate any existing open PR or work item listed below.
     - Score honestly on a 1.0–5.0 scale (items scoring >= #{project.auto_promote_min_score} with risk != high auto-promote to ready for autonomous delivery).
     - `required_capabilities` MUST only include hardware/OS-toolchain tags from #{inspect(@hardware_capabilities)} when strictly required (use `[]` for ordinary CPU/code/test work).
@@ -243,8 +246,14 @@ defmodule CrescendoMaster.AutopilotRunner do
     ## Project Autopilot Focus
     #{if task_focus == "", do: "Improve engine quality, reliability, performance, diagnostics, tests, and tooling.", else: task_focus}
 
-    ## Project Guidelines Excerpt
-    #{if guidelines == "", do: "(none)", else: guidelines}
+    ## Recent Commits on `#{project.default_branch}`
+    #{if recent_commits == "", do: "(unavailable)", else: recent_commits}
+
+    ## Charter Excerpt (`docs/charter.md`)
+    #{if charter_excerpt == "", do: "(none)", else: charter_excerpt}
+
+    ## Project Report Card Excerpt (`docs/project-report-card.md`)
+    #{if report_card_excerpt == "", do: "(none)", else: report_card_excerpt}
 
     ## Existing Open GitHub PRs (DO NOT DUPLICATE)
     #{if prs_md == "", do: "(none)", else: prs_md}
@@ -252,6 +261,23 @@ defmodule CrescendoMaster.AutopilotRunner do
     ## Existing Crescendo Board Items (DO NOT DUPLICATE)
     #{if existing_md == "", do: "(none)", else: existing_md}
     """
+  end
+
+  defp read_recent_commits(workspace) do
+    case ProcessControl.run("git", ["log", "-n", "15", "--oneline"], cd: workspace, timeout_ms: 5_000, stdin: :null) do
+      {:ok, {out, 0}} -> String.trim(out)
+      _ -> ""
+    end
+  end
+
+  defp read_file_excerpt(path, max_bytes) do
+    if File.regular?(path) do
+      path |> File.read!() |> String.slice(0, max_bytes)
+    else
+      ""
+    end
+  rescue
+    _ -> ""
   end
 
   defp resolve_research_workspace(%Project{} = project, state_root, opts) do
