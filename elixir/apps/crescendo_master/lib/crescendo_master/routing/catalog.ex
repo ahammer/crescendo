@@ -92,7 +92,7 @@ defmodule CrescendoMaster.Routing.Catalog do
   def pools_for_role(:scorecard), do: ["agy:gemini", "agy:3p"]
   def pools_for_role(:matrix_verify), do: ["agy:gemini"]
   def pools_for_role(:council_chair), do: ["agy:gemini"]
-  def pools_for_role(:reviewer), do: ["claude", "codex", "agy:3p", "agy:gemini"]
+  def pools_for_role(:reviewer), do: ["agy:3p", "codex", "claude", "agy:gemini"]
   def pools_for_role(:escalation), do: ["agy:3p", "claude", "codex", "agy:gemini"]
   def pools_for_role(:council_panelist), do: ["agy:gemini", "claude", "codex", "agy:3p"]
   def pools_for_role(_), do: ["agy:gemini"]

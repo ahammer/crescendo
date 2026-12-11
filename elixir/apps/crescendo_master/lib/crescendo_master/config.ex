@@ -95,7 +95,9 @@ defmodule CrescendoMaster.Config do
       enabled: Map.get(cfg, "enabled", true),
       config_json: %{
         "hooks" => cfg["hooks"] || %{},
-        "verification" => cfg["verification"] || %{}
+        "verification" => cfg["verification"] || %{},
+        "delivery_mode" => to_string(cfg["delivery_mode"] || "github_pr"),
+        "local_repo_path" => cfg["local_repo_path"]
       }
     }
   end

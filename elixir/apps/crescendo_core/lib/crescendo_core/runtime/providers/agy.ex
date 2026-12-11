@@ -2,14 +2,15 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   @moduledoc """
   Antigravity (`agy`) CLI provider — Crescendo v2's primary $200 workhorse.
 
-  Executes turns non-interactively via `agy --print --output-format stream-json`
-  with `--conversation <id>` continuity, `--mode plan` for read-only helpers/reviewers,
-  and `--json-schema` for structured triage/scorecard/council outputs.
+  Executes turns non-interactively via:
+    `agy --output-format stream-json --dangerously-skip-permissions --model <model> [--mode plan] [--json-schema <schema>] --print <prompt>`
+  and parses the real NDJSON stream (`init`, `step_update`, `result` including `structured_output`).
   Probes both `agy:gemini` and `agy:3p` quota pools via `agy usage --json`.
   """
 
   @behaviour CrescendoCore.Runtime.Provider
 
+  alias CrescendoCore.Pricing
   alias CrescendoCore.Quota.PoolSnapshot
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
@@ -49,10 +50,11 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   def run_turn(session, prompt, opts \\ []) when is_binary(prompt) do
     on_event = Keyword.get(opts, :on_event, fn _ -> :ok end)
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+    model = Keyword.get(opts, :model, session.model)
     args = build_turn_args(session, prompt, opts)
 
     emit(on_event, :turn_started, %{
-      model: Keyword.get(opts, :model, session.model),
+      model: model,
       effort: Keyword.get(opts, :effort, session.effort),
       conversation_id: session.conversation_id
     })
@@ -62,7 +64,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
         session = %{session | active_port: port}
 
         try do
-          result = stream_turn(port, on_event, System.monotonic_time(:millisecond) + timeout_ms, initial_acc())
+          result = stream_turn(port, on_event, System.monotonic_time(:millisecond) + timeout_ms, initial_acc(model))
           updated = %{session | active_port: nil, conversation_id: result.conversation_id || session.conversation_id}
           emit(on_event, :turn_completed, result)
           {:ok, result, updated}
@@ -121,11 +123,8 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     command = Keyword.get(opts, :command, @default_command)
 
     case ProcessControl.resolve_executable(command) do
-      nil ->
-        {:error, :not_installed}
-
-      path ->
-        {:ok, %{provider: :agy, path: path, available: true}}
+      nil -> {:error, :not_installed}
+      path -> {:ok, %{provider: :agy, path: path, available: true}}
     end
   end
 
@@ -141,15 +140,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   defp parse_model_line(line) do
     case Regex.run(~r/^\s*([a-z0-9][a-z0-9._-]+)\s{2,}(.+?)\s*$/, line) do
       [_, slug, display] ->
-        [
-          %{
-            slug: slug,
-            display_name: display,
-            provider: :agy,
-            pool_id: infer_pool_id(slug),
-            family: infer_family(slug)
-          }
-        ]
+        [%{slug: slug, display_name: display, provider: :agy, pool_id: infer_pool_id(slug), family: infer_family(slug)}]
 
       _ ->
         []
@@ -179,22 +170,32 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     json_schema = Keyword.get(opts, :json_schema)
     settings_json = Keyword.get(opts, :settings_json, session.settings_json)
 
-    ["--print", "--output-format", "stream-json", "--dangerously-skip-permissions"]
+    ["--output-format", "stream-json", "--dangerously-skip-permissions"]
     |> maybe_flag("--model", model)
-    |> maybe_flag("--effort", effort)
+    |> maybe_effort_flag(model, effort)
     |> maybe_mode_flag(mode)
     |> maybe_flag("--conversation", session.conversation_id)
     |> maybe_flag("--json-schema", encode_schema(json_schema))
     |> maybe_flag("--settings", encode_schema(settings_json))
-    |> Kernel.++([prompt])
+    |> Kernel.++(["--print", prompt])
+  end
+
+  defp maybe_effort_flag(args, _model, nil), do: args
+  defp maybe_effort_flag(args, _model, ""), do: args
+
+  defp maybe_effort_flag(args, model, effort) do
+    if is_binary(model) and Regex.match?(~r/-(low|medium|high|xhigh|max)$/, model) do
+      args
+    else
+      args ++ ["--effort", to_string(effort)]
+    end
   end
 
   defp maybe_flag(args, _flag, nil), do: args
   defp maybe_flag(args, _flag, ""), do: args
   defp maybe_flag(args, flag, value), do: args ++ [flag, to_string(value)]
 
-  defp maybe_mode_flag(args, :read_only), do: args ++ ["--mode", "plan"]
-  defp maybe_mode_flag(args, :plan), do: args ++ ["--mode", "plan"]
+  defp maybe_mode_flag(args, m) when m in [:read_only, :plan], do: args ++ ["--mode", "plan"]
   defp maybe_mode_flag(args, :auto), do: args ++ ["--mode", "auto"]
   defp maybe_mode_flag(args, :accept_edits), do: args ++ ["--mode", "accept-edits"]
   defp maybe_mode_flag(args, _), do: args
@@ -203,13 +204,14 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   defp encode_schema(str) when is_binary(str), do: str
   defp encode_schema(map) when is_map(map), do: Jason.encode!(map)
 
-  defp initial_acc do
+  defp initial_acc(model) do
     %{
       buffer: "",
       text_parts: [],
+      final_response: nil,
       conversation_id: nil,
       usage: %{input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0},
-      observed_model: nil,
+      observed_model: model,
       structured_output: nil,
       rate_limited: false,
       error: nil
@@ -258,20 +260,36 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     dispatch_stream_message(msg, on_event, acc)
   end
 
-  defp dispatch_stream_message(%{"response" => resp}, on_event, acc) when is_binary(resp) do
-    emit(on_event, :delta, %{stream: :assistant, text: resp})
-    %{acc | text_parts: [resp | acc.text_parts], structured_output: parse_possible_json(resp)}
+  # Real `agy --output-format stream-json` v2 event envelopes
+  defp dispatch_stream_message(%{"event" => "init", "init" => init} = msg, on_event, acc) when is_map(init) do
+    cid = msg["conversation_id"] || acc.conversation_id
+    model = init["model"] || acc.observed_model
+    emit(on_event, :session_started, %{session_id: cid, model: model})
+    %{acc | conversation_id: cid, observed_model: model}
   end
 
-  defp dispatch_stream_message(%{"type" => type} = msg, on_event, acc) when type in ["assistant", "text", "delta", "message"] do
-    case msg["text"] || msg["content"] do
-      chunk when is_binary(chunk) ->
-        emit(on_event, :delta, %{stream: :assistant, text: chunk})
-        %{acc | text_parts: [chunk | acc.text_parts]}
+  defp dispatch_stream_message(%{"event" => "step_update", "step_update" => step}, on_event, acc) when is_map(step) do
+    acc = if is_map(step["usage"]), do: %{acc | usage: normalize_usage(step["usage"])}, else: acc
+    apply_step_update(step, on_event, acc)
+  end
 
-      _ ->
-        acc
+  defp dispatch_stream_message(%{"event" => "result", "result" => res}, on_event, acc) when is_map(res) do
+    acc = if is_binary(res["conversation_id"]), do: %{acc | conversation_id: res["conversation_id"]}, else: acc
+    acc = if is_map(res["usage"]), do: %{acc | usage: normalize_usage(res["usage"])}, else: acc
+
+    if res["status"] == "ERROR" do
+      record_agy_error(res, on_event, acc)
+    else
+      resp = res["response"]
+      structured = res["structured_output"] || parse_possible_json(resp)
+      %{acc | final_response: resp || acc.final_response, structured_output: structured || acc.structured_output}
     end
+  end
+
+  # Flat / mock payload compatibility
+  defp dispatch_stream_message(%{"response" => resp}, on_event, acc) when is_binary(resp) do
+    emit(on_event, :delta, %{stream: :assistant, text: resp})
+    %{acc | final_response: resp, text_parts: [resp | acc.text_parts], structured_output: parse_possible_json(resp)}
   end
 
   defp dispatch_stream_message(%{"type" => type} = msg, on_event, acc) when type in ["thinking", "reasoning"] do
@@ -279,14 +297,26 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     acc
   end
 
-  defp dispatch_stream_message(%{"type" => "tool_use"} = msg, on_event, acc) do
-    emit(on_event, :tool_call, %{name: msg["tool_name"] || msg["name"], arguments: msg["input"] || msg["arguments"]})
+  defp dispatch_stream_message(%{"type" => "error"} = msg, on_event, acc), do: record_agy_error(msg, on_event, acc)
+  defp dispatch_stream_message(%{"status" => "ERROR"} = msg, on_event, acc), do: record_agy_error(msg, on_event, acc)
+  defp dispatch_stream_message(_, _on_event, acc), do: acc
+
+  defp apply_step_update(%{"text_delta" => delta}, on_event, acc) when is_binary(delta) and delta != "" do
+    emit(on_event, :delta, %{stream: :assistant, text: delta})
+    %{acc | text_parts: [delta | acc.text_parts]}
+  end
+
+  defp apply_step_update(%{"thinking_delta" => delta}, on_event, acc) when is_binary(delta) and delta != "" do
+    emit(on_event, :delta, %{stream: :reasoning, text: delta})
     acc
   end
 
-  defp dispatch_stream_message(%{"status" => "ERROR"} = msg, on_event, acc), do: record_agy_error(msg, on_event, acc)
-  defp dispatch_stream_message(%{"type" => "error"} = msg, on_event, acc), do: record_agy_error(msg, on_event, acc)
-  defp dispatch_stream_message(_, _on_event, acc), do: acc
+  defp apply_step_update(%{"step_type" => "tool_call", "tool_name" => name} = step, on_event, acc) do
+    emit(on_event, :tool_call, %{name: name, arguments: step["arguments"]})
+    acc
+  end
+
+  defp apply_step_update(_, _on_event, acc), do: acc
 
   defp record_agy_error(msg, on_event, acc) do
     reason = msg["error"] || msg["message"] || "agy_error"
@@ -318,7 +348,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   end
 
   defp finalize_acc(acc, status) do
-    text = acc.text_parts |> Enum.reverse() |> Enum.join("")
+    text = acc.final_response || acc.text_parts |> Enum.reverse() |> Enum.join("")
 
     %{
       status: status,
@@ -326,7 +356,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
       structured_output: acc.structured_output || parse_possible_json(text),
       conversation_id: acc.conversation_id,
       usage: acc.usage,
-      cost_usd_micro: 0,
+      cost_usd_micro: Pricing.estimate_micro_usd(acc.observed_model, acc.usage),
       observed_model: acc.observed_model,
       error: acc.error
     }
@@ -343,6 +373,8 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     end
   end
 
+  defp parse_possible_json(_), do: nil
+
   defp extract_json_line(output) do
     output
     |> String.split(~r/\r?\n/, trim: true)
@@ -351,9 +383,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   end
 
   defp strip_ansi(str) do
-    str
-    |> String.replace(~r/\e\[[0-9;]*[a-zA-Z]/, "")
-    |> String.replace(~r/^.*\r/, "")
+    str |> String.replace(~r/\e\[[0-9;]*[a-zA-Z]/, "") |> String.replace(~r/^.*\r/, "")
   end
 
   defp rate_limit_error?(reason) do

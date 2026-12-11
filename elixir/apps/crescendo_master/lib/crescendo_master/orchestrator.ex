@@ -1,28 +1,28 @@
 defmodule CrescendoMaster.Orchestrator do
   @moduledoc """
-  Master-side workstream orchestrator loop.
+  Closed-loop Master workstream orchestrator.
 
-  Drives native SQLite `WorkItem`s through:
-  1. **Triage & Scorecarding**: Fast single-model AGY triage or selective 3-model `Council`.
-  2. **Dispatch**: `Governor` weighted project slot + `Cluster.Scheduler` target OS node +
+  Drives native SQLite `WorkItem`s automatically through every stage:
+  1. **Auto-Triage & Selective 3-Model Council**: Untriaged items (`complexity == nil`)
+     run `Triage.triage_item/2` (fast AGY Hydrogen -> selective 3-model Council on complex/high-risk/ambiguous).
+  2. **Delivery Dispatch**: `Governor` weighted project slot + `Cluster.Scheduler` target OS node +
      `Routing.Resolver` (`agy:gemini` primary, `agy:3p` spillover, `$20` plan protection,
-     cross-provider escalation on retry >= 2).
-  3. **Execution**: Streams events from local Linux or remote Mac/Windows worker via `LeaseManager`,
-     updating SQLite `Run` records and broadcasting live updates over `CrescendoMaster.PubSub`.
-  4. **Verification & Tiered Cross-Provider Auto-Merge**: Runs best-effort 3-OS `Cluster.FanOut`
-     matrix + distinct-family `ReviewPolicy` (1 review for low/normal risk, dual for high/complex),
-     then merges approved PRs via `GitHubPR` when `autopilot_merge: true`.
+     cross-provider escalation on retry >= 2). Streams events to per-run JSONL transcripts.
+  3. **Auto-Verification & Tiered Cross-Provider Review**: Items in `"verifying"` run best-effort
+     3-OS `Cluster.FanOut` + real distinct-family `Reviewer.review/5` on the real diff ->
+     `ReviewPolicy.evaluate_merge_gate/4` -> merge or route back with blocking findings.
   """
 
   use GenServer
   require Logger
 
-  alias CrescendoMaster.{Board, GitHubPR, Governor, QuotaProbe, ReviewPolicy}
-  alias CrescendoMaster.Cluster.{FanOut, LeaseManager}
+  alias CrescendoCore.Runtime.ProcessControl
+  alias CrescendoMaster.{Board, GitHubPR, Governor, QuotaProbe, Reviewer, ReviewPolicy, Triage}
+  alias CrescendoMaster.Cluster.{FanOut, LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.WorkItem
 
-  @default_poll_ms 10_000
+  @default_poll_ms 5_000
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -40,16 +40,24 @@ defmodule CrescendoMaster.Orchestrator do
 
   @impl true
   def init(opts) do
-    poll_ms = Keyword.get(opts, :poll_ms, @default_poll_ms)
+    {:ok, bg_sup} = Task.Supervisor.start_link()
+    state_root = Keyword.get(opts, :state_root, System.tmp_dir!())
+    File.mkdir_p!(Path.join(state_root, "transcripts"))
 
     state = %{
-      state_root: Keyword.get(opts, :state_root, System.tmp_dir!()),
+      state_root: state_root,
       governor: Keyword.get(opts, :governor, Governor),
+      registry: Keyword.get(opts, :registry, NodeRegistry),
       lease_manager: Keyword.get(opts, :lease_manager, LeaseManager),
       quota_probe: Keyword.get(opts, :quota_probe, QuotaProbe),
-      poll_ms: poll_ms,
+      bg_sup: bg_sup,
+      poll_ms: Keyword.get(opts, :poll_ms, @default_poll_ms),
       auto_poll: Keyword.get(opts, :auto_poll, true),
+      auto_triage: Keyword.get(opts, :auto_triage, true),
+      auto_verify: Keyword.get(opts, :auto_verify, true),
       active_leases: %{},
+      triaging_keys: MapSet.new(),
+      verifying_keys: MapSet.new(),
       live_transcripts: %{}
     }
 
@@ -63,14 +71,14 @@ defmodule CrescendoMaster.Orchestrator do
      %{
        active_leases: state.active_leases,
        active_count: map_size(state.active_leases),
+       triaging_keys: MapSet.to_list(state.triaging_keys),
+       verifying_keys: MapSet.to_list(state.verifying_keys),
        live_transcripts: state.live_transcripts
      }, state}
   end
 
   @impl true
-  def handle_cast(:poll_now, state) do
-    {:noreply, run_tick(state)}
-  end
+  def handle_cast(:poll_now, state), do: {:noreply, run_tick(state)}
 
   @impl true
   def handle_info(:tick, state) do
@@ -79,7 +87,18 @@ defmodule CrescendoMaster.Orchestrator do
     {:noreply, state}
   end
 
+  def handle_info({:triage_done, key}, state) do
+    broadcast({:board_updated, key})
+    {:noreply, %{state | triaging_keys: MapSet.delete(state.triaging_keys, key)}}
+  end
+
+  def handle_info({:verify_done, key}, state) do
+    broadcast({:board_updated, key})
+    {:noreply, %{state | verifying_keys: MapSet.delete(state.verifying_keys, key)}}
+  end
+
   def handle_info({:lease_update, lease_id, "task.event", %{"event" => ev}}, state) do
+    write_transcript_event(state, lease_id, ev)
     state = append_live_event(state, lease_id, ev)
     broadcast({:run_event, lease_id, ev})
     {:noreply, state}
@@ -111,17 +130,91 @@ defmodule CrescendoMaster.Orchestrator do
     end
   end
 
+  def handle_info(_other, state), do: {:noreply, state}
+
+  # --- Tick Pipeline ---
+
   defp run_tick(state) do
     projects = Board.list_projects(enabled_only: true)
     Enum.reduce(projects, state, &tick_project(&2, &1))
   end
 
   defp tick_project(state, project) do
-    dispatchable = Board.dispatchable_items(project.id, 10)
+    state
+    |> maybe_triage_project(project)
+    |> maybe_dispatch_project(project)
+    |> maybe_verify_project(project)
+  end
+
+  defp maybe_triage_project(%{auto_triage: false} = state, _project), do: state
+
+  defp maybe_triage_project(state, project) do
+    untriaged =
+      Board.list_work_items(project_id: project.id, limit: 20)
+      |> Enum.filter(&(&1.state in ["inbox", "ready"] and is_nil(&1.complexity) and not MapSet.member?(state.triaging_keys, &1.key)))
+
+    Enum.reduce(untriaged, state, fn item, acc ->
+      parent = self()
+
+      {:ok, _} =
+        Task.Supervisor.start_child(acc.bg_sup, fn ->
+          try do
+            Logger.info("Auto-triaging #{item.key} (#{item.title})")
+
+            case Triage.triage_item(item) do
+              {:ok, _} -> :ok
+              {:error, reason} -> Logger.warning("Auto-triage failed for #{item.key}: #{inspect(reason)}")
+            end
+          after
+            send(parent, {:triage_done, item.key})
+          end
+        end)
+
+      %{acc | triaging_keys: MapSet.put(acc.triaging_keys, item.key)}
+    end)
+  end
+
+  defp maybe_dispatch_project(state, project) do
+    dispatchable =
+      Board.dispatchable_items(project.id, 10)
+      |> Enum.reject(&MapSet.member?(state.triaging_keys, &1.key))
+
     Governor.report_demand(project.id, length(dispatchable), state.governor)
 
     Enum.reduce(dispatchable, state, fn item, acc ->
-      maybe_dispatch_item(acc, project, item)
+      # Wait for triage to finish if auto_triage is enabled and item has no complexity yet
+      if acc.auto_triage and is_nil(item.complexity) do
+        acc
+      else
+        maybe_dispatch_item(acc, project, item)
+      end
+    end)
+  end
+
+  defp maybe_verify_project(%{auto_verify: false} = state, _project), do: state
+
+  defp maybe_verify_project(state, project) do
+    verifying =
+      Board.list_work_items(project_id: project.id, state: "verifying", limit: 10)
+      |> Enum.reject(&MapSet.member?(state.verifying_keys, &1.key))
+
+    Enum.reduce(verifying, state, fn item, acc ->
+      parent = self()
+      opts = [registry: acc.registry, lease_manager: acc.lease_manager, quota_probe: acc.quota_probe, perform_merge: true]
+
+      {:ok, _} =
+        Task.Supervisor.start_child(acc.bg_sup, fn ->
+          try do
+            Logger.info("Auto-verifying #{item.key} (sha=#{item.pr_head_sha || "HEAD"})")
+            _ = verify_and_review(item, opts)
+          rescue
+            e -> Logger.error("Verification crashed for #{item.key}: #{Exception.message(e)}")
+          after
+            send(parent, {:verify_done, item.key})
+          end
+        end)
+
+      %{acc | verifying_keys: MapSet.put(acc.verifying_keys, item.key)}
     end)
   end
 
@@ -134,7 +227,6 @@ defmodule CrescendoMaster.Orchestrator do
       frontier? = PolicyState.frontier_status(state.state_root).enabled
       next_attempt = item.attempt_count + 1
       prev_family = if item.author_family, do: String.to_existing_atom(item.author_family)
-
       profile = %{"complexity" => item.complexity || "standard", "risk" => item.risk || "normal"}
 
       with {:ok, route} <-
@@ -153,8 +245,11 @@ defmodule CrescendoMaster.Orchestrator do
                [platform: item.platform, capabilities: item.required_capabilities, provider: route.provider],
                state.governor
              ),
+           run_uid = "run_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
+           transcript_path = Path.join([state.state_root, "transcripts", "#{run_uid}.jsonl"]),
            {:ok, run} <-
              Board.create_run(%{
+               run_uid: run_uid,
                work_item_id: item.id,
                project_id: project.id,
                node_id: node.node_id,
@@ -163,7 +258,8 @@ defmodule CrescendoMaster.Orchestrator do
                provider: Atom.to_string(route.provider),
                pool_id: route.pool_id,
                model: route.model,
-               effort: route.effort
+               effort: route.effort,
+               transcript_path: transcript_path
              }),
            task = build_delivery_task(project, item, route),
            {:ok, lease_id} <- LeaseManager.dispatch(node.node_id, task, self(), server: state.lease_manager) do
@@ -171,6 +267,7 @@ defmodule CrescendoMaster.Orchestrator do
           Board.update_work_item(item, %{
             state: "in_progress",
             attempt_count: next_attempt,
+            branch_name: branch_name_for(item),
             author_provider: Atom.to_string(route.provider),
             author_model: route.model,
             author_family: Atom.to_string(route.family)
@@ -184,6 +281,7 @@ defmodule CrescendoMaster.Orchestrator do
           node_id: node.node_id,
           route: route,
           run: run,
+          transcript_path: transcript_path,
           started_at: DateTime.utc_now()
         }
 
@@ -234,111 +332,267 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp update_item_after_delivery(meta, "ok", payload) do
     if item = Board.get_work_item(meta.item_key) do
-      structured = payload["structured_output"] || %{}
-      pr_url = structured["pr_url"] || extract_pr_url(payload["text"] || "")
-      pr_number = structured["pr_number"] || extract_pr_number(pr_url)
-      pr_sha = structured["pr_head_sha"]
-
-      if pr_url do
-        {:ok, updated} =
-          Board.update_work_item(item, %{
-            state: "verifying",
-            pr_url: pr_url,
-            pr_number: pr_number,
-            pr_head_sha: pr_sha
-          })
-
-        _ = Board.append_workpad(updated, "PR opened (#{pr_url}) by #{meta.route.provider}/#{meta.route.model} on #{meta.node_id}.")
-      else
-        {:ok, updated} = Board.update_work_item(item, %{state: "done"})
-        _ = Board.append_workpad(updated, "Completed on #{meta.node_id} by #{meta.route.provider}/#{meta.route.model}.")
-      end
+      project = Board.get_project(item.project_id)
+      apply_successful_delivery(item, project, meta, payload)
     end
   end
 
   defp update_item_after_delivery(meta, status, payload) do
     if item = Board.get_work_item(meta.item_key) do
-      if item.attempt_count >= item.max_attempts do
-        _ =
-          Board.update_work_item(item, %{
-            state: "retired",
-            retired_reason: "exhausted #{item.max_attempts} attempts: #{payload["error"] || status}"
-          })
-      else
-        _ = Board.update_work_item(item, %{state: "ready"})
-
-        _ =
-          Board.append_workpad(
-            item,
-            "Attempt #{item.attempt_count} failed (#{status}: #{payload["error"]}); queued for cross-provider retry."
-          )
-      end
+      apply_failed_delivery(item, status, payload)
     end
   end
 
-  @doc "Runs best-effort 3-OS verification matrix + tiered cross-provider review + optional auto-merge for a PR work item."
+  defp apply_successful_delivery(item, project, meta, payload) do
+    workspace = payload["workspace"]
+    structured = payload["structured_output"] || %{}
+    pr_url = structured["pr_url"] || extract_pr_url(payload["text"] || "")
+    pr_number = structured["pr_number"] || extract_pr_number(pr_url)
+    head_sha = structured["pr_head_sha"] || read_workspace_head_sha(workspace)
+    local_mode? = get_in(project.config_json || %{}, ["delivery_mode"]) == "local_branch"
+    next_meta = Map.put(item.metadata || %{}, "workspace", workspace)
+
+    cond do
+      pr_url != nil ->
+        {:ok, updated} =
+          Board.update_work_item(item, %{
+            state: "verifying",
+            pr_url: pr_url,
+            pr_number: pr_number,
+            pr_head_sha: head_sha,
+            metadata: next_meta
+          })
+
+        _ = Board.append_workpad(updated, "PR opened (#{pr_url}) by #{meta.route.provider}/#{meta.route.model} on #{meta.node_id}.")
+
+      local_mode? and is_binary(head_sha) ->
+        {:ok, updated} = Board.update_work_item(item, %{state: "verifying", pr_head_sha: head_sha, metadata: next_meta})
+
+        _ =
+          Board.append_workpad(
+            updated,
+            "Branch #{updated.branch_name} committed (#{String.slice(head_sha, 0, 10)}) by #{meta.route.provider}/#{meta.route.model}; entering verification."
+          )
+
+      true ->
+        {:ok, updated} = Board.update_work_item(item, %{state: "done"})
+        _ = Board.append_workpad(updated, "Completed on #{meta.node_id} by #{meta.route.provider}/#{meta.route.model}.")
+    end
+  end
+
+  defp apply_failed_delivery(item, status, payload) do
+    if item.attempt_count >= item.max_attempts do
+      _ =
+        Board.update_work_item(item, %{
+          state: "retired",
+          retired_reason: "exhausted #{item.max_attempts} attempts: #{payload["error"] || status}"
+        })
+    else
+      _ = Board.update_work_item(item, %{state: "ready"})
+
+      _ =
+        Board.append_workpad(
+          item,
+          "Attempt #{item.attempt_count} failed (#{status}: #{payload["error"]}); queued for cross-provider retry."
+        )
+    end
+  end
+
+  @doc "Runs best-effort 3-OS verification matrix + tiered cross-provider review + optional auto-merge for a PR/branch work item."
   @spec verify_and_review(WorkItem.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def verify_and_review(%WorkItem{} = item, opts \\ []) do
     project = Board.get_project(item.project_id)
     sha = item.pr_head_sha || "HEAD"
     {:ok, matrix_res} = run_project_matrix(project, item, sha, opts)
-    {:ok, reviewer_routes} = ReviewPolicy.plan_reviewers(item, opts)
-    reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, Keyword.get(opts, :review_runner))
+    quota_status = safe_quota_status(Keyword.get(opts, :quota_probe, QuotaProbe))
+    {:ok, reviewer_routes} = ReviewPolicy.plan_reviewers(item, Keyword.put_new(opts, :pool_states, quota_status.pool_states))
+    diff_text = fetch_diff_for_review(project, item)
+    runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
+    reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, opts)
     apply_merge_gate(project, item, reviews, matrix_res, opts)
   end
 
   defp run_project_matrix(project, item, sha, opts) do
     case get_in(project.config_json || %{}, ["verification", "matrix"]) || [] do
-      [] -> {:ok, %{matrix: nil, status: "skipped_all", pr_head_sha: sha, results: []}}
-      targets -> FanOut.run_matrix(item, sha, normalize_matrix_targets(targets), opts)
+      [] ->
+        {:ok, %{matrix: nil, status: "skipped_all", pr_head_sha: sha, results: []}}
+
+      targets ->
+        workspace = get_in(item.metadata || %{}, ["workspace"])
+        FanOut.run_matrix(item, sha, normalize_matrix_targets(targets, workspace), opts)
     end
   end
 
-  defp execute_reviews(routes, item, sha, matrix_res, runner) when is_function(runner, 3) do
+  defp default_review_runner(diff_text, opts) do
+    fn route, item, matrix_res ->
+      case Reviewer.review(route, item, matrix_res, diff_text, opts) do
+        {:ok, verdict_map} ->
+          {:ok, verdict_map}
+
+        {:error, reason} ->
+          Logger.warning("Cross-provider reviewer #{route.provider}/#{route.model} failed: #{inspect(reason)}")
+          {:error, reason}
+      end
+    end
+  end
+
+  defp execute_reviews(routes, item, sha, matrix_res, runner, opts) when is_function(runner, 3) do
     author_fam = to_string(Catalog.family_of(item.author_model, item.author_provider))
+    quota_probe = Keyword.get(opts, :quota_probe, QuotaProbe)
 
-    Enum.map(routes, fn route ->
-      {:ok, verdict_map} = runner.(route, item, matrix_res)
+    Enum.flat_map(routes, fn route ->
+      case runner.(route, item, matrix_res) do
+        {:ok, verdict_map} ->
+          record_review_run(item, route, verdict_map["_run_meta"], quota_probe)
 
-      {:ok, rec} =
-        Board.record_review(%{
-          work_item_id: item.id,
-          pr_head_sha: sha,
-          provider: Atom.to_string(route.provider),
-          model: route.model,
-          family: Atom.to_string(route.family),
-          distinct_family: Atom.to_string(route.family) != author_fam,
-          verdict: verdict_map["verdict"] || "approve",
-          summary: verdict_map["summary"] || "",
-          findings: verdict_map
-        })
+          {:ok, rec} =
+            Board.record_review(%{
+              work_item_id: item.id,
+              pr_head_sha: sha,
+              provider: Atom.to_string(route.provider),
+              model: route.model,
+              family: Atom.to_string(route.family),
+              distinct_family: Atom.to_string(route.family) != author_fam,
+              verdict: verdict_map["verdict"] || "approve",
+              summary: verdict_map["summary"] || "",
+              findings: Map.delete(verdict_map, "_run_meta")
+            })
 
-      rec
+          [rec]
+
+        {:error, _reason} ->
+          []
+      end
     end)
   end
 
-  defp execute_reviews(_routes, _item, _sha, _matrix_res, _runner), do: []
+  defp execute_reviews(_routes, _item, _sha, _matrix_res, _runner, _opts), do: []
+
+  defp record_review_run(item, route, %{usage: u, cost_usd_micro: cost}, quota_probe) do
+    if cost > 0, do: safe_record_spend(quota_probe, route.pool_id, cost)
+
+    {:ok, run} =
+      Board.create_run(%{
+        work_item_id: item.id,
+        project_id: item.project_id,
+        node_id: "master-review",
+        node_os: Atom.to_string(ProcessControl.platform()),
+        role: "reviewer",
+        provider: Atom.to_string(route.provider),
+        pool_id: route.pool_id,
+        model: route.model,
+        effort: route.effort
+      })
+
+    _ =
+      Board.finish_run(run, %{
+        status: "ok",
+        input_tokens: u[:input_tokens] || 0,
+        cached_tokens: u[:cache_read_tokens] || 0,
+        output_tokens: u[:output_tokens] || 0,
+        thinking_tokens: u[:thinking_tokens] || 0,
+        estimated_cost_usd_micro: cost
+      })
+
+    :ok
+  end
+
+  defp record_review_run(_, _, _, _), do: :ok
 
   defp apply_merge_gate(project, item, reviews, matrix_res, opts) do
     case ReviewPolicy.evaluate_merge_gate(project, item, reviews, matrix_res.matrix) do
       {:allow_merge, info} ->
-        if Keyword.get(opts, :perform_merge, false) and item.pr_number, do: _ = GitHubPR.merge_pr(project.repo_slug, item.pr_number)
-        {:ok, _} = Board.update_work_item(item, %{state: "done"})
+        maybe_land_delivery(project, item, opts)
+        {:ok, updated} = Board.update_work_item(item, %{state: "done"})
+
+        _ =
+          Board.append_workpad(
+            updated,
+            "Verified & approved (#{info.approvals} review(s), skipped_os=#{inspect(info.skipped_platforms)}); marked done."
+          )
+
         {:ok, %{decision: :merged, info: info, matrix: matrix_res, reviews: reviews}}
 
       {:request_changes, blockers} ->
-        {:ok, _} = Board.update_work_item(item, %{state: "ready"})
-        {:ok, _} = Board.append_workpad(item, "Review/Matrix requested changes: #{Enum.join(blockers, "; ")}")
+        {:ok, updated} = Board.update_work_item(item, %{state: "ready"})
+        _ = Board.append_workpad(updated, "Review/Matrix requested changes: #{Enum.join(blockers, "; ")}")
         {:ok, %{decision: :changes_requested, blockers: blockers, matrix: matrix_res, reviews: reviews}}
 
       {:hold, reason} ->
+        _ = Board.append_workpad(item, "Verification/review held: #{reason}")
         {:ok, %{decision: :held, reason: reason, matrix: matrix_res, reviews: reviews}}
     end
   end
 
+  defp maybe_land_delivery(project, item, opts) do
+    if Keyword.get(opts, :perform_merge, false) do
+      cond do
+        item.pr_number != nil ->
+          _ = GitHubPR.merge_pr(project.repo_slug, item.pr_number)
+
+        get_in(project.config_json || %{}, ["delivery_mode"]) == "local_branch" ->
+          merge_local_branch(project, item)
+
+        true ->
+          :ok
+      end
+    end
+  end
+
+  defp merge_local_branch(project, item) do
+    repo = get_in(project.config_json || %{}, ["local_repo_path"])
+    ws = get_in(item.metadata || %{}, ["workspace"])
+
+    if is_binary(repo) and is_binary(ws) and File.dir?(ws) and is_binary(item.branch_name) do
+      _ = ProcessControl.run("git", ["push", repo, "HEAD:refs/heads/#{item.branch_name}"], cd: ws, timeout_ms: 30_000)
+    end
+
+    :ok
+  end
+
+  defp fetch_diff_for_review(project, item) do
+    cond do
+      item.pr_number != nil ->
+        case GitHubPR.pr_diff(project.repo_slug, item.pr_number) do
+          {:ok, diff} -> diff
+          _ -> ""
+        end
+
+      ws = get_in(item.metadata || %{}, ["workspace"]) ->
+        base = project.default_branch || "main"
+
+        case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, output_limit: 200_000) do
+          {:ok, {diff, 0}} -> diff
+          _ -> ""
+        end
+
+      true ->
+        ""
+    end
+  end
+
   defp build_delivery_task(project, item, route) do
+    branch = branch_name_for(item)
+    cfg = project.config_json || %{}
+    local_mode? = cfg["delivery_mode"] == "local_branch"
+    local_repo = cfg["local_repo_path"]
+    hooks = build_effective_hooks(cfg["hooks"] || %{}, local_mode?, local_repo, project.default_branch, branch)
+
+    delivery_instructions =
+      if local_mode? do
+        """
+        You are working in an isolated git clone on branch `#{branch}` (branched from `#{project.default_branch}`).
+        Implement the requested change cleanly, run the full test/lint checks, and commit your work with a clear commit message on `#{branch}`.
+        Do NOT push to any external remote. Your final message should summarize the files changed and test results.
+        """
+      else
+        """
+        Implement the change cleanly on branch `#{branch}`, run tests, push your branch, and open a GitHub PR referencing #{item.key}.
+        """
+      end
+
     prompt = """
-    You are executing Crescendo work item #{item.key} for repository #{project.repo_slug}.
+    You are executing Crescendo work item #{item.key} for project #{project.name} (#{project.repo_slug}).
 
     ## Title
     #{item.title}
@@ -352,14 +606,15 @@ defmodule CrescendoMaster.Orchestrator do
     ## Workpad / Prior Context
     #{item.workpad}
 
-    Implement the change cleanly on a feature branch, run tests, push your branch, and open a GitHub PR referencing #{item.key}.
+    ## Delivery Instructions
+    #{delivery_instructions}
     """
 
     %{
       "kind" => "agent",
       "work_item" => item.key,
       "workspace_key" => "#{project.id}_#{item.key}",
-      "hooks" => get_in(project.config_json || %{}, ["hooks"]) || %{},
+      "hooks" => hooks,
       "provider" => Atom.to_string(route.provider),
       "model" => route.model,
       "effort" => route.effort,
@@ -368,11 +623,36 @@ defmodule CrescendoMaster.Orchestrator do
     }
   end
 
-  defp normalize_matrix_targets(targets) do
+  defp build_effective_hooks(hooks, true, local_repo, base_branch, branch) when is_binary(local_repo) do
+    default_after_create =
+      "git clone --branch #{base_branch} --single-branch #{local_repo} . && git checkout -b #{branch}"
+
+    Map.put_new(hooks, "after_create", default_after_create)
+  end
+
+  defp build_effective_hooks(hooks, _, _, _, _), do: hooks
+
+  defp branch_name_for(%WorkItem{key: key}) do
+    "crescendo/" <> String.downcase(String.replace(key, ~r/[^a-zA-Z0-9-]/, "-"))
+  end
+
+  defp read_workspace_head_sha(ws) when is_binary(ws) do
+    case ProcessControl.run("git", ["rev-parse", "HEAD"], cd: ws, timeout_ms: 5_000) do
+      {:ok, {sha, 0}} -> String.trim(sha)
+      _ -> nil
+    end
+  end
+
+  defp read_workspace_head_sha(_), do: nil
+
+  defp normalize_matrix_targets(targets, workspace) do
     Enum.map(targets, fn t ->
+      raw_cmd = to_string(t["command"] || t[:command] || "true")
+      cmd = if is_binary(workspace), do: "cd #{workspace} && #{raw_cmd}", else: raw_cmd
+
       %{
         platform: to_string(t["platform"] || t[:platform] || "linux"),
-        command: to_string(t["command"] || t[:command] || "true"),
+        command: cmd,
         requires: List.wrap(t["requires"] || t[:requires] || [])
       }
     end)
@@ -382,10 +662,19 @@ defmodule CrescendoMaster.Orchestrator do
     Enum.any?(state.active_leases, fn {_lid, meta} -> meta.item_key == key end)
   end
 
+  defp write_transcript_event(state, lease_id, ev) do
+    case Map.get(state.active_leases, lease_id) do
+      %{transcript_path: path} when is_binary(path) ->
+        _ = File.write(path, Jason.encode!(ev) <> "\n", [:append])
+
+      _ ->
+        :ok
+    end
+  end
+
   defp append_live_event(state, lease_id, ev) do
     existing = Map.get(state.live_transcripts, lease_id, [])
-    updated = [ev | existing] |> Enum.take(100)
-    put_in(state.live_transcripts[lease_id], updated)
+    put_in(state.live_transcripts[lease_id], Enum.take([ev | existing], 100))
   end
 
   defp safe_quota_status(probe) do

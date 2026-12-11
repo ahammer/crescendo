@@ -6,6 +6,7 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
 
   @behaviour CrescendoCore.Runtime.Provider
 
+  alias CrescendoCore.Pricing
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
   @default_command "claude"
@@ -210,12 +211,11 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
   end
 
   defp apply_message(%{"type" => "result"} = msg, on_event, acc) do
-    cost_micro = parse_cost_micro(msg["total_cost_usd"], acc.cost_usd_micro)
     usage = parse_claude_usage(msg["usage"], acc.usage)
+    cost_micro = effective_claude_cost(msg["total_cost_usd"], acc, usage)
     is_err = msg["is_error"] == true
     result_text = if is_binary(msg["result"]), do: msg["result"]
-    rate_limited? = is_err and rate_limit_error?(result_text || "")
-    if rate_limited?, do: emit(on_event, :rate_limited, %{pool_id: "claude", reason: result_text})
+    throttled? = record_claude_error_signals(is_err, result_text, on_event)
 
     %{
       acc
@@ -224,12 +224,30 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
         cost_usd_micro: cost_micro,
         structured_output: msg["structured_output"] || parse_possible_json(result_text),
         text_parts: maybe_append_result_text(acc.text_parts, result_text),
-        rate_limited: acc.rate_limited or rate_limited?,
+        rate_limited: acc.rate_limited or throttled?,
         error: if(is_err, do: result_text || :claude_result_error, else: acc.error)
     }
   end
 
   defp apply_message(_, _on_event, acc), do: acc
+
+  defp effective_claude_cost(total_usd, acc, usage) do
+    case parse_cost_micro(total_usd, acc.cost_usd_micro) do
+      c when c > 0 -> c
+      _ -> Pricing.estimate_micro_usd(acc.observed_model, usage)
+    end
+  end
+
+  defp record_claude_error_signals(true, text, on_event) do
+    msg = text || ""
+    rl? = rate_limit_error?(msg)
+    auth? = auth_error?(msg)
+    if rl?, do: emit(on_event, :rate_limited, %{pool_id: "claude", reason: text})
+    if auth?, do: emit(on_event, :error, %{pool_id: "claude", reason: "authentication_failed"})
+    rl? or auth?
+  end
+
+  defp record_claude_error_signals(false, _text, _on_event), do: false
 
   defp parse_cost_micro(n, _fallback) when is_number(n), do: round(n * 1_000_000)
   defp parse_cost_micro(_, fallback), do: fallback
@@ -279,6 +297,11 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
 
     String.contains?(down, "rate limit") or String.contains?(down, "quota") or String.contains?(down, "429") or
       String.contains?(down, "overloaded")
+  end
+
+  defp auth_error?(reason) do
+    down = String.downcase(reason)
+    String.contains?(down, "failed to authenticate") or String.contains?(down, "oauth") or String.contains?(down, "authentication_failed")
   end
 
   defp emit(on_event, kind, payload) do

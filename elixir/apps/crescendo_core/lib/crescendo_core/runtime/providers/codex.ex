@@ -9,6 +9,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
 
   @behaviour CrescendoCore.Runtime.Provider
 
+  alias CrescendoCore.Pricing
   alias CrescendoCore.Quota.PoolSnapshot
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
@@ -207,10 +208,17 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
     input = u["input_tokens"] || 0
     output = u["output_tokens"] || 0
     cached = u["cached_input_tokens"] || 0
+    thinking = u["reasoning_output_tokens"] || 0
 
     %{
       acc
-      | usage: %{input_tokens: input, output_tokens: output, thinking_tokens: 0, cache_read_tokens: cached, total_tokens: input + output}
+      | usage: %{
+          input_tokens: input,
+          output_tokens: output,
+          thinking_tokens: thinking,
+          cache_read_tokens: cached,
+          total_tokens: input + output
+        }
     }
   end
 
@@ -231,7 +239,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
       structured_output: parse_possible_json(text),
       conversation_id: acc.thread_id,
       usage: acc.usage,
-      cost_usd_micro: 0,
+      cost_usd_micro: Pricing.estimate_micro_usd(acc.observed_model || "gpt-6.2-sol", acc.usage),
       observed_model: acc.observed_model,
       error: acc.error
     }

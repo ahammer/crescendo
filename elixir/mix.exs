@@ -33,6 +33,19 @@ defmodule Crescendo.Umbrella.MixProject do
 
   defp releases do
     [
+      crescendo_master_native: [
+        applications: [
+          crescendo_core: :permanent,
+          crescendo_worker: :permanent,
+          crescendo_master: :permanent
+        ]
+      ],
+      crescendo_worker_native: [
+        applications: [
+          crescendo_core: :permanent,
+          crescendo_worker: :permanent
+        ]
+      ],
       crescendo_master: [
         applications: [
           crescendo_core: :permanent,

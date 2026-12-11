@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+INSTALL_ROOT="${CRESCENDO_V2_LIB:-$HOME/.local/lib/crescendo-v2}"
+CONFIG_DIR="${CRESCENDO_V2_CONFIG_DIR:-$HOME/.config/crescendo-v2}"
+STATE_DIR="${CRESCENDO_V2_STATE_DIR:-$HOME/.local/state/crescendo-v2}"
+SYSTEMD_DIR="$HOME/.config/systemd/user"
+CONFIG_FILE="$CONFIG_DIR/crescendo.yml"
+RELEASE_DIR="$INSTALL_ROOT/release"
+
+mkdir -p "$INSTALL_ROOT" "$CONFIG_DIR" "$STATE_DIR/pki" "$SYSTEMD_DIR" "$HOME/.local/bin"
+
+echo "==> Building Crescendo v2 production OTP release..."
+cd "$ROOT/elixir"
+MIX_ENV=prod mix deps.get --only prod >/dev/null
+MIX_ENV=prod mix release crescendo_master_native --overwrite
+
+echo "==> Installing release to $RELEASE_DIR..."
+rm -rf "${RELEASE_DIR}.next"
+cp -a "_build/prod/rel/crescendo_master_native" "${RELEASE_DIR}.next"
+rm -rf "$RELEASE_DIR"
+mv "${RELEASE_DIR}.next" "$RELEASE_DIR"
+
+echo "==> Installing CLI wrapper ~/.local/bin/crescendo-v2..."
+cat > "$HOME/.local/bin/crescendo-v2" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+REL="$HOME/.local/lib/crescendo-v2/release/bin/crescendo_master_native"
+CFG="${CRESCENDO_V2_CONFIG:-$HOME/.config/crescendo-v2/crescendo.yml}"
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  master)
+    export CRESCENDO_CONFIG="${1:-$CFG}"
+    exec "$REL" start
+    ;;
+  mcp)
+    target="${1:-$CFG}"
+    exec "$REL" eval "CrescendoMaster.CLI.run([\"mcp\", \"$target\"])"
+    ;;
+  ctl)
+    tool="${1:-crescendo_cluster_status}"
+    args="${2:-{}}"
+    exec "$REL" eval "CrescendoMaster.CLI.run([\"ctl\", \"$CFG\", \"$tool\", ~S($args)])"
+    ;;
+  cluster)
+    # Forward all args via System.argv / env to avoid shell-quoting issues
+    export CRESCENDO_CLI_ARGS
+    CRESCENDO_CLI_ARGS="$(python3 -c 'import json,sys; print(json.dumps(["cluster"] + sys.argv[1:]))' "$@")"
+    exec "$REL" eval 'CrescendoMaster.CLI.run(Jason.decode!(System.fetch_env!("CRESCENDO_CLI_ARGS")))'
+    ;;
+  *)
+    echo "Usage: crescendo-v2 <master|mcp|ctl|cluster> ..."
+    exit 1
+    ;;
+esac
+WRAPPER
+chmod +x "$HOME/.local/bin/crescendo-v2"
+
+LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")"
+LAN_IP="${LAN_IP:-127.0.0.1}"
+
+if [ ! -f "$STATE_DIR/pki/ca.pem" ]; then
+  echo "==> Initializing Cluster CA in $STATE_DIR/pki..."
+  "$HOME/.local/bin/crescendo-v2" cluster ca init "$STATE_DIR/pki"
+fi
+
+if [ ! -f "$STATE_DIR/pki/master.pem" ]; then
+  echo "==> Issuing Master server mTLS cert (SANs: localhost, 127.0.0.1, $LAN_IP)..."
+  "$HOME/.local/bin/crescendo-v2" cluster cert master "$STATE_DIR/pki" --sans "DNS:localhost,IP:127.0.0.1,IP:$LAN_IP"
+fi
+
+if [ ! -f "$CONFIG_FILE" ]; then
+  echo "==> Writing default Linux Master config to $CONFIG_FILE..."
+  cat > "$CONFIG_FILE" <<YAML
+server:
+  host: 0.0.0.0
+  port: 4280
+
+paths:
+  state: $STATE_DIR
+
+cluster:
+  enabled: true
+  host: 0.0.0.0
+  port: 4281
+  pki_dir: $STATE_DIR/pki
+  heartbeat_interval_ms: 15000
+  lease_grace_ms: 60000
+  local_worker:
+    enabled: true
+    node_id: linux-main
+    slots: 2
+    priority: 100
+    capabilities: [linux, gpu, vulkan, mise]
+    locks:
+      gpu: 1
+
+providers:
+  agy:
+    enabled: true
+    command: agy
+    pools:
+      gemini: {soft_spillover_below_percent: 15, pause_below_percent: 3}
+      3p:     {soft_spillover_below_percent: 10, pause_below_percent: 3}
+  claude:
+    enabled: true
+    command: claude
+    daily_budget_usd: 15
+  codex:
+    enabled: true
+    command: codex
+    pools:
+      default: {pause_below_percent: 5}
+
+projects:
+  crescendo:
+    name: Crescendo v2
+    repo: ahammer/crescendo
+    default_branch: v2
+    delivery_mode: local_branch
+    local_repo_path: $ROOT
+    weight: 2
+    autopilot_merge: true
+    auto_promote_min_score: 4.0
+    verification:
+      matrix:
+        - {platform: linux, command: "cd elixir && mix format --check-formatted && mix specs.check && mix credo --strict && mix test"}
+        - {platform: macos, command: "cd elixir && mix test apps/crescendo_core apps/crescendo_worker"}
+        - {platform: windows, command: "cd elixir && mix test apps/crescendo_core apps/crescendo_worker"}
+YAML
+fi
+
+echo "==> Installing systemd user service crescendo-v2.service..."
+cat > "$SYSTEMD_DIR/crescendo-v2.service" <<UNIT
+[Unit]
+Description=Crescendo v2 Master Coordinator (Linux)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="CRESCENDO_CONFIG=$CONFIG_FILE"
+ExecStart=$RELEASE_DIR/bin/crescendo_master_native start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+
+systemctl --user daemon-reload
+systemctl --user enable crescendo-v2.service >/dev/null 2>&1 || true
+systemctl --user restart crescendo-v2.service
+
+echo "==> Waiting for http://127.0.0.1:4280/api/v1/state..."
+for _ in $(seq 1 30); do
+  if curl -sf http://127.0.0.1:4280/api/v1/state >/dev/null 2>&1; then
+    echo "==> Crescendo v2 is LIVE!"
+    curl -s http://127.0.0.1:4280/api/v1/state | python3 -m json.tool | head -n 45
+    exit 0
+  fi
+  sleep 0.5
+done
+
+echo "ERROR: Crescendo v2 did not become healthy on :4280" >&2
+journalctl --user -u crescendo-v2.service -n 40 --no-pager >&2 || true
+exit 1

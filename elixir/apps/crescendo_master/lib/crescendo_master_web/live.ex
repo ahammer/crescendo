@@ -207,6 +207,26 @@ defmodule CrescendoMasterWeb.WorkItemLive do
         <% end %>
       </div>
 
+      <div class="card" style="margin-bottom: 16px;">
+        <h3>Runs &amp; Telemetry</h3>
+        <table>
+          <thead><tr><th>Run</th><th>Role</th><th>Node</th><th>Provider/Model</th><th>Status</th><th>Tokens</th><th>Est. USD</th></tr></thead>
+          <tbody>
+            <%= for run <- @item.runs do %>
+              <tr>
+                <td><code><%= run.run_uid %></code></td>
+                <td><%= run.role %></td>
+                <td><%= run.node_id %> (<%= run.node_os %>)</td>
+                <td><%= run.provider %>/<%= run.model %></td>
+                <td><span class="badge"><%= run.status %></span></td>
+                <td><%= run.input_tokens + run.output_tokens %></td>
+                <td>$<%= :io_lib.format("~.4f", [run.estimated_cost_usd_micro / 1_000_000]) %></td>
+              </tr>
+            <% end %>
+          </tbody>
+        </table>
+      </div>
+
       <div class="card">
         <h3>Workpad</h3>
         <pre><%= @item.workpad %></pre>
