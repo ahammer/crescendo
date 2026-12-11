@@ -33,12 +33,49 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
              )
   end
 
-  test "Resolver gates tier_3 behind FrontierMode and escalates cross-provider on retry >= 2" do
+  test "Resolver enables Neon/Sol/Opus tier_2 floor and tier_3 Frontier by default, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
+    # Standard work defaults to tier_2 (Neon / Opus / Sol mix) when Frontier is enabled
+    assert {:ok, std_delivery} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8")
+
+    assert std_delivery.tier == 2
+    assert std_delivery.model == "gemini-4-neon-high"
+
+    assert {:ok, std_opus_review} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
+               previous_family: :gemini,
+               exclude_families: [:gemini]
+             )
+
+    assert std_opus_review.tier == 2
+    assert std_opus_review.model == "claude-opus-5-5-medium"
+
+    assert {:ok, std_sol_review} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
+               previous_family: :claude,
+               exclude_families: [:gemini, :claude]
+             )
+
+    assert std_sol_review.tier == 2
+    assert std_sol_review.model == "gpt-6.2-sol"
+
+    assert {:ok, default_uncapped} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9")
+
+    assert default_uncapped.tier == 3
+    assert default_uncapped.cap_reason == nil
+
     assert {:ok, capped} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9", frontier_enabled: false)
 
     assert capped.tier == 2
     assert capped.cap_reason == "frontier_mode_off"
+
+    assert {:ok, legacy_std} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9", frontier_enabled: false)
+
+    assert legacy_std.tier == 1
+    assert legacy_std.model == "gemini-4-carbon-medium"
 
     assert {:ok, uncapped} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9", frontier_enabled: true)
@@ -57,19 +94,25 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert retry.role == :escalation
   end
 
-  test "PolicyState persists gain and timed FrontierMode atomically" do
+  test "PolicyState enables FrontierMode by default and persists gain and FrontierMode atomically" do
     tmp = Path.join(System.tmp_dir!(), "crescendo_pol_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(tmp) end)
+
+    assert %{enabled: true, expires_at: nil, error: nil} = PolicyState.frontier_status(tmp)
 
     assert {:ok, %{gain: 1.5}} = PolicyState.set_gain(tmp, 1.5)
     assert PolicyState.gain_status(tmp).gain == 1.5
 
-    assert {:ok, %{enabled: true, expires_at: exp}} = PolicyState.set_frontier(tmp, true)
-    assert is_binary(exp)
+    assert {:ok, %{enabled: false, expires_at: nil}} = PolicyState.set_frontier(tmp, false)
+    assert PolicyState.frontier_status(tmp).enabled == false
+
+    assert {:ok, %{enabled: true, expires_at: nil}} = PolicyState.set_frontier(tmp, true)
     assert PolicyState.frontier_status(tmp).enabled == true
 
-    assert {:ok, %{enabled: false}} = PolicyState.set_frontier(tmp, false)
-    assert PolicyState.frontier_status(tmp).enabled == false
+    future = DateTime.add(DateTime.utc_now(), 3600, :second)
+    assert {:ok, %{enabled: true, expires_at: exp}} = PolicyState.set_frontier(tmp, true, future)
+    assert is_binary(exp)
+    assert PolicyState.frontier_status(tmp, DateTime.add(future, 60, :second)).enabled == false
   end
 
   test "ReviewPolicy enforces tiered single vs dual reviews and best-effort OS matrix" do

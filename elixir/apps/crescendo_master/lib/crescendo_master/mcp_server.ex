@@ -195,10 +195,10 @@ defmodule CrescendoMaster.MCPServer do
       tool("crescendo_quota_status", "Read live 4-pool quota status (agy:gemini, agy:3p, claude, codex) and weekly pacing.", true, %{}, []),
       tool("crescendo_gain_get", "Read global intelligence gain (0..2).", true, %{}, []),
       tool("crescendo_gain_set", "Set global intelligence gain (0..2).", false, %{"gain" => %{"type" => "number"}}, ["gain"]),
-      tool("crescendo_frontier_mode_get", "Read unified timed Frontier/Boost permission.", true, %{}, []),
+      tool("crescendo_frontier_mode_get", "Read unified Frontier/Boost permission (enabled by default).", true, %{}, []),
       tool(
         "crescendo_frontier_mode_set",
-        "Enable or disable timed Frontier/Boost permission (tier_3 models).",
+        "Enable or disable Frontier/Boost permission (tier_3 models; optional ISO-8601 expires_at).",
         false,
         %{
           "enabled" => %{"type" => "boolean"},

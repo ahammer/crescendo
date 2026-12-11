@@ -578,6 +578,17 @@ defmodule CrescendoMaster.Orchestrator do
     end
   end
 
+  defp apply_failed_delivery(item, "rate_limited", payload) do
+    refunded = max((item.attempt_count || 1) - 1, 0)
+    _ = Board.update_work_item(item, %{state: "ready", attempt_count: refunded})
+
+    _ =
+      Board.append_workpad(
+        item,
+        "Provider rate-limited/auth-failed (#{payload["error"] || "rate_limited"}); refunded attempt and re-queued on another pool."
+      )
+  end
+
   defp apply_failed_delivery(item, status, payload) do
     if item.attempt_count >= item.max_attempts do
       _ =
@@ -603,12 +614,19 @@ defmodule CrescendoMaster.Orchestrator do
     sha = item.pr_head_sha || "HEAD"
     {:ok, matrix_res} = run_project_matrix(project, item, sha, opts)
     quota_status = safe_quota_status(Keyword.get(opts, :quota_probe, QuotaProbe))
+    state_root = Keyword.get(opts, :state_root, Application.get_env(:crescendo_master, :state_root, System.tmp_dir!()))
 
-    case ReviewPolicy.plan_reviewers(item, Keyword.put_new(opts, :pool_states, quota_status.pool_states)) do
+    review_opts =
+      opts
+      |> Keyword.put_new(:pool_states, quota_status.pool_states)
+      |> Keyword.put_new(:gain, PolicyState.gain_status(state_root).gain)
+      |> Keyword.put_new(:frontier_enabled, PolicyState.frontier_status(state_root).enabled)
+
+    case ReviewPolicy.plan_reviewers(item, review_opts) do
       {:ok, reviewer_routes} ->
         diff_text = fetch_diff_for_review(project, item)
         runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
-        reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, opts)
+        reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, review_opts)
         apply_merge_gate(project, item, reviews, matrix_res, opts)
 
       {:wait, reason} ->
@@ -836,7 +854,7 @@ defmodule CrescendoMaster.Orchestrator do
         log_header = git_commit_provenance(ws, base, item.branch_name)
 
         diff =
-          case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, output_limit: 200_000) do
+          case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, retain_head_bytes: 200_000) do
             {:ok, {d, 0}} -> d
             _ -> ""
           end
@@ -988,7 +1006,10 @@ defmodule CrescendoMaster.Orchestrator do
   defp write_transcript_event(state, lease_id, ev) do
     case Map.get(state.active_leases, lease_id) do
       %{transcript_path: path} when is_binary(path) ->
-        _ = File.write(path, Jason.encode!(ev) <> "\n", [:append])
+        case Jason.encode(ev) do
+          {:ok, encoded} -> _ = File.write(path, encoded <> "\n", [:append])
+          {:error, _} -> :ok
+        end
 
       _ ->
         :ok

@@ -57,7 +57,7 @@ defmodule CrescendoWorker.Executor do
     t0 = System.monotonic_time(:millisecond)
 
     result =
-      case ProcessControl.run_shell(cmd, cd: workspace, env: env, timeout_ms: timeout_ms, output_limit: 262_144) do
+      case ProcessControl.run_shell(cmd, cd: workspace, env: env, timeout_ms: timeout_ms, retain_tail_bytes: 262_144) do
         {:ok, {out, 0}} ->
           %{
             "lease_id" => lease_id,

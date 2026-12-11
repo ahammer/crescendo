@@ -3,7 +3,7 @@ defmodule CrescendoMaster.Routing.Resolver do
   Multi-provider Intelligence Gain v2 router.
 
   1. Maps `(complexity, risk)` + deterministic `gain` (`0.0..2.0`) -> target capability tier (`0..3`).
-  2. Gates `tier_3` behind unified timed `FrontierMode` (visibly capping to `tier_2` when off).
+  2. Gates `tier_3` behind unified `FrontierMode` (enabled by default; visibly capping to `tier_2` when off).
   3. Selects provider pool respecting strict `$20` plan protection (`claude` & `codex` NEVER take
      `:delivery` or `:delivery_spillover`), spilling over `agy:gemini -> agy:3p` when `agy:gemini`
      dips below its soft threshold, and switching model family on stuck retries (`attempt >= 2`).
@@ -29,7 +29,7 @@ defmodule CrescendoMaster.Routing.Resolver do
 
   Options:
   - `:gain` (float `0.0..2.0`, default `1.0`)
-  - `:frontier_enabled` (boolean, default `false`)
+  - `:frontier_enabled` (boolean, default `true`)
   - `:pool_states` (map `%{pool_id => :ok | :soft_limit | :paused}`)
   - `:attempt` (pos_integer, default `1`)
   - `:previous_family` (atom | nil — used to prefer a distinct family on retry escalation or review)
@@ -39,7 +39,7 @@ defmodule CrescendoMaster.Routing.Resolver do
   @spec resolve(map(), Catalog.role(), term(), keyword()) :: {:ok, decision()} | {:wait, String.t()} | {:error, term()}
   def resolve(profile, role, identity, opts \\ []) when is_map(profile) and is_atom(role) do
     gain = Keyword.get(opts, :gain, 1.0)
-    frontier? = Keyword.get(opts, :frontier_enabled, false)
+    frontier? = Keyword.get(opts, :frontier_enabled, true)
     pool_states = Keyword.get(opts, :pool_states, %{})
     attempt = Keyword.get(opts, :attempt, 1)
     previous_family = Keyword.get(opts, :previous_family)
@@ -47,7 +47,7 @@ defmodule CrescendoMaster.Routing.Resolver do
     pinned_pool = Keyword.get(opts, :pinned_pool)
 
     effective_role = if role == :delivery and attempt >= 2, do: :escalation, else: role
-    base_tier = base_tier(profile, attempt)
+    base_tier = base_tier(profile, attempt, frontier?)
     requested_tier = apply_gain(base_tier, gain, identity, role)
     capped? = requested_tier == 3 and not frontier?
     effective_tier = if capped?, do: 2, else: requested_tier
@@ -75,22 +75,21 @@ defmodule CrescendoMaster.Routing.Resolver do
     end
   end
 
-  defp base_tier(profile, attempt) do
+  defp base_tier(profile, attempt, frontier?) do
     complexity = to_string(profile[:complexity] || profile["complexity"] || "standard")
     risk = to_string(profile[:risk] || profile["risk"] || "normal")
 
-    base =
-      case complexity do
-        "routine" -> 0
-        "standard" -> 1
-        "complex" -> 2
-        "exceptional" -> 3
-        _ -> 1
-      end
-
+    base = complexity_tier(complexity)
     base = if risk == "high", do: max(base, 1), else: base
-    if attempt >= 2, do: min(base + 1, 3), else: base
+    bumped = if attempt >= 2, do: min(base + 1, 3), else: base
+    if frontier?, do: max(bumped, 2), else: bumped
   end
+
+  defp complexity_tier("routine"), do: 0
+  defp complexity_tier("standard"), do: 1
+  defp complexity_tier("complex"), do: 2
+  defp complexity_tier("exceptional"), do: 3
+  defp complexity_tier(_), do: 1
 
   defp apply_gain(base, gain, identity, role) do
     target = if gain <= 1.0, do: base * gain, else: base + (gain - 1.0) * (3 - base)

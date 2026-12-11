@@ -66,6 +66,10 @@ defmodule CrescendoMaster.Reviewer do
     Review the implementation strictly against the acceptance criteria, correctness, safety, and test evidence.
     Reply ONLY with JSON matching the schema: {"verdict":"approve"|"request_changes"|"block","summary":"...","blocking_issues":[],"suggestions":[]}.
 
+    ## Reviewer Execution Budget (STRICT)
+    - Do NOT run shell, `cargo`, `mix`, build, lint, or test commands. The Cross-Platform Verification Matrix below already executed the verification suite; treat its reported results as the authoritative CI evidence.
+    - Review directly from the supplied diff, acceptance criteria, and verification matrix. Only perform at most 3 targeted read-only file reads if a diff hunk needs surrounding context, then emit your JSON verdict immediately.
+
     ## Work Item: #{item.key} — #{item.title}
     Author: #{item.author_provider || "unknown"} / #{item.author_model || "unknown"}
 

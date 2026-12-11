@@ -2,11 +2,10 @@ defmodule CrescendoMaster.Routing.PolicyState do
   @moduledoc """
   Atomic operator-owned policy files persisted under `state_root`:
   - `intelligence-policy.json`: global `gain` (`0.0..2.0`) and revision.
-  - `frontier-mode.json`: unified provider-agnostic timed Frontier/Boost permission
+  - `frontier-mode.json`: unified provider-agnostic Frontier/Boost permission
     gating `tier_3` models (Gemini 4 Neon XHigh, Claude Opus 5.5 High, GPT-6 Astra).
+    Enabled by default unless explicitly disabled or expired.
   """
-
-  @default_frontier_minutes 60
 
   @doc "Reads the current global gain policy."
   @spec gain_status(Path.t()) :: map()
@@ -45,11 +44,11 @@ defmodule CrescendoMaster.Routing.PolicyState do
 
   def set_gain(_state_root, _gain), do: {:error, "gain must be a number between 0.0 and 2.0"}
 
-  @doc "Reads the unified Frontier/Boost timed permission."
+  @doc "Reads the unified Frontier/Boost permission (enabled by default unless disabled or expired)."
   @spec frontier_status(Path.t(), DateTime.t()) :: map()
   def frontier_status(state_root, now \\ DateTime.utc_now()) when is_binary(state_root) do
     file = Path.join(state_root, "frontier-mode.json")
-    default = %{enabled: false, expires_at: nil, error: nil}
+    default = %{enabled: true, expires_at: nil, error: nil}
 
     case File.read(file) do
       {:error, :enoent} ->
@@ -63,7 +62,7 @@ defmodule CrescendoMaster.Routing.PolicyState do
     end
   end
 
-  @doc "Atomically enables or disables timed Frontier/Boost permission (defaults to 60 minutes when enabled)."
+  @doc "Atomically enables or disables Frontier/Boost permission (persistent when `expires_at` is nil, or timed when an ISO-8601 timestamp/DateTime is provided)."
   @spec set_frontier(Path.t(), boolean(), String.t() | DateTime.t() | nil) :: {:ok, map()} | {:error, String.t()}
   def set_frontier(state_root, enabled, expires_at \\ nil) when is_binary(state_root) and is_boolean(enabled) do
     with {:ok, iso_expiry} <- resolve_expiry(enabled, expires_at) do
@@ -78,7 +77,7 @@ defmodule CrescendoMaster.Routing.PolicyState do
   defp decode_frontier(raw, now, default) do
     case Jason.decode(raw) do
       {:ok, %{"enabled" => false}} ->
-        default
+        %{enabled: false, expires_at: nil, error: nil}
 
       {:ok, %{"enabled" => true, "expires_at" => exp}} when is_binary(exp) ->
         case DateTime.from_iso8601(exp) do
@@ -90,16 +89,16 @@ defmodule CrescendoMaster.Routing.PolicyState do
             %{default | error: "frontier expiry is invalid"}
         end
 
+      {:ok, %{"enabled" => true}} ->
+        %{enabled: true, expires_at: nil, error: nil}
+
       _ ->
         %{default | error: "frontier policy is invalid"}
     end
   end
 
   defp resolve_expiry(false, _), do: {:ok, nil}
-
-  defp resolve_expiry(true, nil) do
-    {:ok, DateTime.utc_now() |> DateTime.add(@default_frontier_minutes * 60, :second) |> DateTime.to_iso8601()}
-  end
+  defp resolve_expiry(true, nil), do: {:ok, nil}
 
   defp resolve_expiry(true, %DateTime{} = dt), do: {:ok, DateTime.to_iso8601(dt)}
 

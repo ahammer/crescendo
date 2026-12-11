@@ -14,7 +14,7 @@ defmodule CrescendoMaster.AutopilotRunner do
 
   alias CrescendoCore.Runtime.{ProcessControl, Provider}
   alias CrescendoMaster.{Autopilot, Board, GitHubPR, QuotaProbe}
-  alias CrescendoMaster.Routing.Resolver
+  alias CrescendoMaster.Routing.{PolicyState, Resolver}
   alias CrescendoMaster.Schema.Project
 
   @hardware_capabilities ~w(gpu vulkan metal xcode msvc dx12 docker)
@@ -120,10 +120,17 @@ defmodule CrescendoMaster.AutopilotRunner do
 
   defp default_runner(%Project{} = project, workspace, prompt) do
     quota_status = safe_quota_status()
+    state_root = Application.get_env(:crescendo_master, :state_root, System.tmp_dir!())
+    gain = PolicyState.gain_status(state_root).gain
+    frontier? = PolicyState.frontier_status(state_root).enabled
     profile = %{"complexity" => "standard", "risk" => "low"}
 
     with {:ok, route} <-
-           Resolver.resolve(profile, :research, {project.id, :autopilot}, pool_states: quota_status.pool_states),
+           Resolver.resolve(profile, :research, {project.id, :autopilot},
+             gain: gain,
+             frontier_enabled: frontier?,
+             pool_states: quota_status.pool_states
+           ),
          {:ok, mod} <- Provider.module_for(route.provider),
          {:ok, session} <- mod.start_session(workspace, model: route.model, effort: route.effort, mode: :read_only) do
       try do

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/share/mise/installs/elixir/latest/bin:$HOME/.local/share/mise/installs/erlang/latest/bin:$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 INSTALL_ROOT="${CRESCENDO_V2_LIB:-$HOME/.local/lib/crescendo-v2}"
 CONFIG_DIR="${CRESCENDO_V2_CONFIG_DIR:-$HOME/.config/crescendo-v2}"
@@ -28,7 +28,7 @@ echo "==> Installing CLI wrapper ~/.local/bin/crescendo-v2..."
 cat > "$HOME/.local/bin/crescendo-v2" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/share/mise/installs/elixir/latest/bin:$HOME/.local/share/mise/installs/erlang/latest/bin:$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 REL="$HOME/.local/lib/crescendo-v2/release/bin/crescendo_master_native"
 CFG="${CRESCENDO_V2_CONFIG:-$HOME/.config/crescendo-v2/crescendo.yml}"
 

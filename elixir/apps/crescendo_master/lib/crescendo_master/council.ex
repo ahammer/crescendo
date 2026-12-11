@@ -14,7 +14,7 @@ defmodule CrescendoMaster.Council do
 
   @default_panelists [
     %{provider: :agy, model: "gemini-4-neon-high", effort: "high"},
-    %{provider: :agy, model: "claude-sonnet-5-5-high", effort: "high"},
+    %{provider: :agy, model: "claude-opus-5-5-medium", effort: "medium"},
     %{provider: :codex, model: "gpt-6.2-sol", effort: "high"}
   ]
 

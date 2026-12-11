@@ -55,16 +55,16 @@ defmodule CrescendoCore.Runtime.ProcessControl do
     end
   end
 
-  @doc "Runs a command to completion with a timeout and optional max output bytes, cleaning up the whole tree on exit/timeout."
+  @doc "Runs a command to completion with a timeout and optional output bounds (`:output_limit`, `:retain_tail_bytes`, `:retain_head_bytes`), cleaning up the whole tree on exit/timeout."
   @spec run(String.t(), [String.t()], keyword()) ::
           {:ok, {String.t(), non_neg_integer()}} | {:error, term()}
   def run(executable, args, opts \\ []) do
     timeout_ms = Keyword.get(opts, :timeout_ms, 60_000)
-    output_limit = Keyword.get(opts, :output_limit)
+    output_mode = parse_output_mode(opts)
 
     with {:ok, port} <- open_port(executable, args, Keyword.merge([line: false, stderr_to_stdout: true], opts)) do
       try do
-        collect(port, "", System.monotonic_time(:millisecond) + timeout_ms, output_limit)
+        collect(port, "", System.monotonic_time(:millisecond) + timeout_ms, output_mode)
       after
         stop(port)
       end
@@ -251,7 +251,23 @@ defmodule CrescendoCore.Runtime.ProcessControl do
     ArgumentError -> :ok
   end
 
-  defp collect(port, acc, deadline, limit) do
+  defp parse_output_mode(opts) do
+    cond do
+      is_integer(opts[:retain_tail_bytes]) and opts[:retain_tail_bytes] > 0 ->
+        {:retain_tail, opts[:retain_tail_bytes]}
+
+      is_integer(opts[:retain_head_bytes]) and opts[:retain_head_bytes] > 0 ->
+        {:retain_head, opts[:retain_head_bytes]}
+
+      is_integer(opts[:output_limit]) and opts[:output_limit] > 0 ->
+        {:abort, opts[:output_limit]}
+
+      true ->
+        :unlimited
+    end
+  end
+
+  defp collect(port, acc, deadline, mode) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
@@ -259,12 +275,9 @@ defmodule CrescendoCore.Runtime.ProcessControl do
     else
       receive do
         {^port, {:data, chunk}} when is_binary(chunk) ->
-          next = acc <> chunk
-
-          if is_integer(limit) and byte_size(next) > limit do
-            {:error, {:output_limit, binary_part(next, 0, limit)}}
-          else
-            collect(port, next, deadline, limit)
+          case append_chunk(acc, chunk, mode) do
+            {:ok, next} -> collect(port, next, deadline, mode)
+            {:error, reason} -> {:error, reason}
           end
 
         {^port, {:exit_status, status}} ->
@@ -272,6 +285,38 @@ defmodule CrescendoCore.Runtime.ProcessControl do
       after
         remaining -> {:error, :timeout}
       end
+    end
+  end
+
+  defp append_chunk(acc, chunk, :unlimited), do: {:ok, acc <> chunk}
+
+  defp append_chunk(acc, chunk, {:abort, limit}) do
+    next = acc <> chunk
+
+    if byte_size(next) > limit do
+      {:error, {:output_limit, binary_part(next, 0, limit)}}
+    else
+      {:ok, next}
+    end
+  end
+
+  defp append_chunk(acc, chunk, {:retain_tail, limit}) do
+    next = acc <> chunk
+
+    if byte_size(next) > limit do
+      {:ok, binary_part(next, byte_size(next) - limit, limit)}
+    else
+      {:ok, next}
+    end
+  end
+
+  defp append_chunk(acc, chunk, {:retain_head, limit}) do
+    remaining = limit - byte_size(acc)
+
+    cond do
+      remaining <= 0 -> {:ok, acc}
+      byte_size(chunk) <= remaining -> {:ok, acc <> chunk}
+      true -> {:ok, acc <> binary_part(chunk, 0, remaining)}
     end
   end
 end

@@ -2,7 +2,7 @@ defmodule CrescendoCore.WorkspaceAndTLSTest do
   use ExUnit.Case, async: true
 
   alias CrescendoCore.Cluster.{Protocol, TLS}
-  alias CrescendoCore.Runtime.ProcessControl
+  alias CrescendoCore.Runtime.{Event, ProcessControl}
   alias CrescendoCore.Workspace
 
   setup do
@@ -85,5 +85,30 @@ defmodule CrescendoCore.WorkspaceAndTLSTest do
 
     assert {:error, :unknown_frame_type} = Protocol.decode(~s({"v":1,"type":"evil.op","payload":{}}))
     assert {:error, {:unsupported_protocol_version, 99}} = Protocol.decode(~s({"v":99,"type":"node.hello","payload":{}}))
+  end
+
+  test "ProcessControl retain_tail_bytes and retain_head_bytes bound output without killing commands" do
+    assert {:ok, {tail, 0}} =
+             ProcessControl.run_shell("printf '0123456789abcdefghijklmnopqrstuvwxyz'",
+               timeout_ms: 5_000,
+               retain_tail_bytes: 10
+             )
+
+    assert tail == "qrstuvwxyz"
+
+    assert {:ok, {head, 0}} =
+             ProcessControl.run_shell("printf '0123456789abcdefghijklmnopqrstuvwxyz'",
+               timeout_ms: 5_000,
+               retain_head_bytes: 10
+             )
+
+    assert head == "0123456789"
+  end
+
+  test "Event.to_map/1 safely serializes non-JSON tuple payloads" do
+    ev = Event.new(:turn_completed, :agy, %{error: {:exit_status, 2}, nested: %{code: {:bad, 1}}})
+    map = Event.to_map(ev)
+    assert {:ok, encoded} = Jason.encode(map)
+    assert String.contains?(encoded, "exit_status")
   end
 end

@@ -95,7 +95,7 @@ defmodule CrescendoMaster.GitHubPR do
 
     case ProcessControl.run(gh, ["pr", "diff", to_string(pr_number), "--repo", repo_slug],
            timeout_ms: 30_000,
-           output_limit: 512_000,
+           retain_head_bytes: 512_000,
            stdin: :null
          ) do
       {:ok, {diff, 0}} -> {:ok, diff}

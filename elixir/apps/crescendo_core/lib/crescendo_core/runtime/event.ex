@@ -69,13 +69,19 @@ defmodule CrescendoCore.Runtime.Event do
   defp parse_provider(_), do: {:error, :unknown_provider}
 
   defp stringify_keys(map) when is_map(map) do
-    Map.new(map, fn
+    map
+    |> maybe_from_struct()
+    |> Map.new(fn
       {k, v} when is_atom(k) -> {Atom.to_string(k), stringify_keys(v)}
-      {k, v} -> {k, stringify_keys(v)}
+      {k, v} -> {to_string(k), stringify_keys(v)}
     end)
   end
 
   defp stringify_keys(list) when is_list(list), do: Enum.map(list, &stringify_keys/1)
   defp stringify_keys(val) when is_atom(val) and val not in [true, false, nil], do: Atom.to_string(val)
-  defp stringify_keys(val), do: val
+  defp stringify_keys(val) when is_binary(val) or is_number(val) or is_boolean(val) or is_nil(val), do: val
+  defp stringify_keys(val), do: inspect(val)
+
+  defp maybe_from_struct(%{__struct__: _} = s), do: Map.from_struct(s)
+  defp maybe_from_struct(map), do: map
 end

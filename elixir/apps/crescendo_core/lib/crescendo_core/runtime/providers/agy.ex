@@ -33,7 +33,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
           provider: :agy,
           command: exe,
           workspace: Path.expand(workspace),
-          model: Keyword.get(opts, :model, "gemini-4-carbon-medium"),
+          model: Keyword.get(opts, :model, "gemini-4-neon-high"),
           effort: Keyword.get(opts, :effort),
           mode: Keyword.get(opts, :mode, :auto),
           conversation_id: Keyword.get(opts, :conversation_id),
