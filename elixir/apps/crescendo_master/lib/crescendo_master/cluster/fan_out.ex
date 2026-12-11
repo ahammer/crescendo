@@ -167,12 +167,16 @@ defmodule CrescendoMaster.Cluster.FanOut do
         }
 
       {:lease_update, ^lease_id, "task.turn_result", payload} ->
+        err_detail = tail_snippet(payload["text"] || "", 500)
+        reason = payload["error"] || "failed"
+        summary = if err_detail != "", do: "#{reason}: #{err_detail}", else: reason
+
         %{
           platform: platform,
           node_id: node_id,
           status: "failed",
           duration_ms: payload["duration_ms"] || System.monotonic_time(:millisecond) - t0,
-          summary: first_line(payload["error"] || payload["text"] || "failed")
+          summary: summary
         }
 
       {:lease_disconnected, ^lease_id, ^node_id} ->
@@ -200,5 +204,13 @@ defmodule CrescendoMaster.Cluster.FanOut do
 
   defp first_line(text) do
     text |> to_string() |> String.split(~r/\r?\n/, trim: true) |> List.last() || ""
+  end
+
+  defp tail_snippet(text, max_chars) do
+    text
+    |> to_string()
+    |> String.trim()
+    |> String.slice(-max_chars, max_chars)
+    |> String.replace(~r/\s+/, " ")
   end
 end

@@ -181,16 +181,31 @@ defmodule CrescendoCore.Runtime.ProcessControl do
   defp maybe_cd(opts, nil), do: opts
   defp maybe_cd(opts, dir) when is_binary(dir), do: [{:cd, String.to_charlist(dir)} | opts]
 
-  defp maybe_env(opts, nil), do: opts
+  @sanitized_otp_vars ~w(
+    ROOTDIR BINDIR EMU PROGNAME ERL_PROG ERL_AFLAGS ERL_ZFLAGS
+    ELIXIR_ERL_OPTIONS MIX_ENV MIX_BUILD_PATH MIX_DEPS_PATH CRESCENDO_CONFIG
+  )
 
-  defp maybe_env(opts, env) when is_map(env) or is_list(env) do
-    charlist_env =
-      Enum.map(env, fn
-        {k, nil} -> {String.to_charlist(to_string(k)), false}
-        {k, v} -> {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))}
-      end)
+  defp maybe_env(opts, env) do
+    sanitized =
+      System.get_env()
+      |> Map.keys()
+      |> Enum.filter(&(String.starts_with?(&1, "RELEASE_") or &1 in @sanitized_otp_vars))
+      |> Enum.map(&{String.to_charlist(&1), false})
 
-    [{:env, charlist_env} | opts]
+    custom =
+      case env do
+        nil ->
+          []
+
+        map_or_list when is_map(map_or_list) or is_list(map_or_list) ->
+          Enum.map(map_or_list, fn
+            {k, nil} -> {String.to_charlist(to_string(k)), false}
+            {k, v} -> {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))}
+          end)
+      end
+
+    [{:env, sanitized ++ custom} | opts]
   end
 
   defp os_pid(port) do

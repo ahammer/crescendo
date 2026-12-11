@@ -41,19 +41,20 @@ case "$cmd" in
     exec "$REL" start
     ;;
   mcp)
-    target="${1:-$CFG}"
-    exec "$REL" eval "CrescendoMaster.CLI.run([\"mcp\", \"$target\"])"
+    export CRESCENDO_MCP_CFG="${1:-$CFG}"
+    exec "$REL" eval 'CrescendoMaster.CLI.main(["mcp", System.fetch_env!("CRESCENDO_MCP_CFG")])'
     ;;
   ctl)
-    tool="${1:-crescendo_cluster_status}"
-    args="${2:-{}}"
-    exec "$REL" eval "CrescendoMaster.CLI.run([\"ctl\", \"$CFG\", \"$tool\", ~S($args)])"
+    export CRESCENDO_CTL_CFG="$CFG"
+    export CRESCENDO_CTL_TOOL="${1:-crescendo_cluster_status}"
+    export CRESCENDO_CTL_ARGS="${2:-"{}"}"
+    exec "$REL" eval 'CrescendoMaster.CLI.main(["ctl", System.fetch_env!("CRESCENDO_CTL_CFG"), System.fetch_env!("CRESCENDO_CTL_TOOL"), System.fetch_env!("CRESCENDO_CTL_ARGS")])'
     ;;
   cluster)
     # Forward all args via System.argv / env to avoid shell-quoting issues
     export CRESCENDO_CLI_ARGS
     CRESCENDO_CLI_ARGS="$(python3 -c 'import json,sys; print(json.dumps(["cluster"] + sys.argv[1:]))' "$@")"
-    exec "$REL" eval 'CrescendoMaster.CLI.run(Jason.decode!(System.fetch_env!("CRESCENDO_CLI_ARGS")))'
+    exec "$REL" eval 'CrescendoMaster.CLI.main(Jason.decode!(System.fetch_env!("CRESCENDO_CLI_ARGS")))'
     ;;
   *)
     echo "Usage: crescendo-v2 <master|mcp|ctl|cluster> ..."

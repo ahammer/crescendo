@@ -15,6 +15,8 @@ defmodule CrescendoMaster.Triage do
   alias CrescendoMaster.{Board, Council}
   alias CrescendoMaster.Schema.WorkItem
 
+  @hardware_capabilities ~w(gpu vulkan metal xcode msvc dx12 docker)
+
   @triage_schema %{
     "type" => "object",
     "additionalProperties" => false,
@@ -34,7 +36,10 @@ defmodule CrescendoMaster.Triage do
       "complexity" => %{"type" => "string", "enum" => ~w(routine standard complex exceptional)},
       "risk" => %{"type" => "string", "enum" => ~w(low normal high)},
       "platform" => %{"type" => "string", "enum" => ~w(any linux macos windows)},
-      "required_capabilities" => %{"type" => "array", "items" => %{"type" => "string"}},
+      "required_capabilities" => %{
+        "type" => "array",
+        "items" => %{"type" => "string", "enum" => @hardware_capabilities}
+      },
       "impact" => %{"type" => "integer", "minimum" => 1, "maximum" => 5},
       "confidence" => %{"type" => "integer", "minimum" => 1, "maximum" => 5},
       "effort" => %{"type" => "integer", "minimum" => 1, "maximum" => 5},
@@ -63,7 +68,14 @@ defmodule CrescendoMaster.Triage do
         end
 
       platform = if item.platform == "any", do: final_decision["platform"] || "any", else: item.platform
-      caps = Enum.uniq((item.required_capabilities || []) ++ List.wrap(final_decision["required_capabilities"] || []))
+
+      suggested_caps =
+        final_decision["required_capabilities"]
+        |> List.wrap()
+        |> Enum.map(&String.downcase(to_string(&1)))
+        |> Enum.filter(&(&1 in @hardware_capabilities))
+
+      caps = Enum.uniq((item.required_capabilities || []) ++ suggested_caps)
 
       {:ok, updated_item} =
         Board.update_work_item(item, %{
@@ -150,6 +162,7 @@ defmodule CrescendoMaster.Triage do
     Scoring guidance (1=lowest, 5=highest):
     - complexity: routine (small bounded edit/test), standard (normal feature/fix), complex (multi-module/concurrency/protocol), exceptional (novel architecture)
     - risk: low (isolated tests/docs), normal (app logic), high (security/auth/data-loss/production cutover)
+    - required_capabilities: ONLY physical/OS-toolchain capabilities from #{inspect(@hardware_capabilities)} if strictly required (e.g. GPU shaders, Xcode, MSVC). Leave empty [] for ordinary code/web/CLI/test work!
     - ambiguous: true only if acceptance criteria are genuinely unclear or conflicting.
     """
   end

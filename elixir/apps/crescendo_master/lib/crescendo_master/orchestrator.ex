@@ -58,10 +58,15 @@ defmodule CrescendoMaster.Orchestrator do
       active_leases: %{},
       triaging_keys: MapSet.new(),
       verifying_keys: MapSet.new(),
+      waiting_reasons: %{},
       live_transcripts: %{}
     }
 
-    if state.auto_poll, do: Process.send_after(self(), :tick, 1_000)
+    if state.auto_poll do
+      reconcile_orphaned_in_progress()
+      Process.send_after(self(), :tick, 1_000)
+    end
+
     {:ok, state}
   end
 
@@ -73,6 +78,7 @@ defmodule CrescendoMaster.Orchestrator do
        active_count: map_size(state.active_leases),
        triaging_keys: MapSet.to_list(state.triaging_keys),
        verifying_keys: MapSet.to_list(state.verifying_keys),
+       waiting_reasons: state.waiting_reasons,
        live_transcripts: state.live_transcripts
      }, state}
   end
@@ -285,10 +291,15 @@ defmodule CrescendoMaster.Orchestrator do
           started_at: DateTime.utc_now()
         }
 
+        state = %{state | waiting_reasons: Map.delete(state.waiting_reasons, item.key)}
         put_in(state.active_leases[lease_id], meta)
       else
-        {:wait, _reason} ->
-          state
+        {:wait, reason} ->
+          if Map.get(state.waiting_reasons, item.key) != reason do
+            Logger.info("Work item #{item.key} waiting: #{reason}")
+          end
+
+          put_in(state.waiting_reasons[item.key], reason)
 
         {:error, reason} ->
           Governor.release(project.id, item.key, state.governor)
@@ -560,11 +571,15 @@ defmodule CrescendoMaster.Orchestrator do
 
       ws = get_in(item.metadata || %{}, ["workspace"]) ->
         base = project.default_branch || "main"
+        log_header = git_commit_provenance(ws, base, item.branch_name)
 
-        case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, output_limit: 200_000) do
-          {:ok, {diff, 0}} -> diff
-          _ -> ""
-        end
+        diff =
+          case ProcessControl.run("git", ["diff", "#{base}..HEAD"], cd: ws, timeout_ms: 15_000, output_limit: 200_000) do
+            {:ok, {d, 0}} -> d
+            _ -> ""
+          end
+
+        log_header <> "\n" <> diff
 
       true ->
         ""
@@ -623,9 +638,31 @@ defmodule CrescendoMaster.Orchestrator do
     }
   end
 
+  defp reconcile_orphaned_in_progress do
+    Board.list_work_items(state: "in_progress", limit: 100)
+    |> Enum.each(fn item ->
+      Logger.warning("Reconciling orphaned in_progress item #{item.key} back to ready after Master restart")
+      _ = Board.update_work_item(item, %{state: "ready"})
+      _ = Board.append_workpad(item, "Reconciled back to ready after Master restart.")
+    end)
+  rescue
+    _ -> :ok
+  end
+
+  defp git_commit_provenance(ws, base, branch) do
+    log =
+      case ProcessControl.run("git", ["log", "--stat", "#{base}..HEAD"], cd: ws, timeout_ms: 10_000) do
+        {:ok, {out, 0}} -> String.trim(out)
+        _ -> "(unable to read git log)"
+      end
+
+    "# Branch: #{branch || "unknown"} (base: #{base})\n# Commits on feature branch:\n#{log}\n"
+  end
+
   defp build_effective_hooks(hooks, true, local_repo, base_branch, branch) when is_binary(local_repo) do
     default_after_create =
-      "git clone --branch #{base_branch} --single-branch #{local_repo} . && git checkout -b #{branch}"
+      "git clone --branch #{base_branch} --single-branch #{local_repo} . && git checkout -b #{branch} && " <>
+        "if [ -d '#{local_repo}/elixir/deps' ] && [ ! -d elixir/deps ]; then cp -a '#{local_repo}/elixir/deps' elixir/deps; fi"
 
     Map.put_new(hooks, "after_create", default_after_create)
   end

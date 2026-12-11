@@ -316,6 +316,18 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
     acc
   end
 
+  defp apply_step_update(%{"step_type" => st, "state" => state} = step, on_event, acc)
+       when is_binary(st) and st not in ["user_input", "agent_response"] do
+    emit(on_event, :tool_result, %{
+      step_type: st,
+      state: state,
+      step_index: step["step_index"],
+      duration_seconds: step["duration_seconds"]
+    })
+
+    acc
+  end
+
   defp apply_step_update(_, _on_event, acc), do: acc
 
   defp record_agy_error(msg, on_event, acc) do

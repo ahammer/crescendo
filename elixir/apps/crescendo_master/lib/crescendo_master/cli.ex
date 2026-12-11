@@ -110,6 +110,7 @@ defmodule CrescendoMaster.CLI do
   def run(_), do: {:error, usage()}
 
   defp start_sqlite_only(cfg) do
+    Logger.configure(level: :error)
     File.mkdir_p!(cfg.state_root)
     Application.put_env(:crescendo_master, :state_root, cfg.state_root)
     repo_cfg = Application.get_env(:crescendo_master, Repo, [])
@@ -123,7 +124,8 @@ defmodule CrescendoMaster.CLI do
       end
       |> case do
         :ok ->
-          Repo.migrate!()
+          path = Application.app_dir(:crescendo_master, "priv/repo/migrations")
+          Ecto.Migrator.run(Repo, path, :up, all: true, log: false)
           Enum.each(cfg.projects, &Board.upsert_project/1)
           :ok
 
