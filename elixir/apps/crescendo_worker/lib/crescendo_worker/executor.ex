@@ -97,7 +97,7 @@ defmodule CrescendoWorker.Executor do
     providers_cfg = Keyword.get(opts, :providers, %{})
     cmd = get_in(providers_cfg, [to_string(provider_name), "command"]) || to_string(provider_name)
     mode = parse_mode(task["mode"])
-    timeout_ms = task["timeout_ms"] || 900_000
+    timeout_ms = task["timeout_ms"] || 1_800_000
 
     with {:ok, mod} <- Provider.module_for(provider_name),
          {:ok, session} <-

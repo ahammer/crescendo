@@ -14,7 +14,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
   @default_command "codex"
-  @default_timeout_ms 900_000
+  @default_timeout_ms 1_800_000
 
   @impl true
   def id, do: :codex

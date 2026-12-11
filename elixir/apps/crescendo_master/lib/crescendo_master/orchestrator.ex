@@ -359,7 +359,8 @@ defmodule CrescendoMaster.Orchestrator do
                effort: route.effort,
                transcript_path: transcript_path
              }),
-           task = build_delivery_task(project, item, route),
+           slot = allocate_slot(state.active_leases, get_in(item.metadata || %{}, ["slot"])),
+           task = build_delivery_task(project, item, route, slot),
            {:ok, lease_id} <- LeaseManager.dispatch(node.node_id, task, self(), server: state.lease_manager) do
         {:ok, _} =
           Board.update_work_item(item, %{
@@ -368,7 +369,8 @@ defmodule CrescendoMaster.Orchestrator do
             branch_name: branch_name_for(item),
             author_provider: Atom.to_string(route.provider),
             author_model: route.model,
-            author_family: Atom.to_string(route.family)
+            author_family: Atom.to_string(route.family),
+            metadata: Map.put(item.metadata || %{}, "slot", slot)
           })
 
         broadcast({:board_updated, item.key})
@@ -377,6 +379,7 @@ defmodule CrescendoMaster.Orchestrator do
           item_key: item.key,
           project_id: project.id,
           node_id: node.node_id,
+          slot: slot,
           route: route,
           run: run,
           transcript_path: transcript_path,
@@ -669,7 +672,8 @@ defmodule CrescendoMaster.Orchestrator do
 
       targets ->
         workspace = get_in(item.metadata || %{}, ["workspace"])
-        proj_env = get_in(project.config_json || %{}, ["env"]) || %{}
+        slot = get_in(item.metadata || %{}, ["slot"]) || 0
+        proj_env = expand_slot_env(get_in(project.config_json || %{}, ["env"]) || %{}, slot)
         FanOut.run_matrix(item, sha, normalize_matrix_targets(targets, workspace, proj_env), opts)
     end
   end
@@ -909,12 +913,12 @@ defmodule CrescendoMaster.Orchestrator do
     end
   end
 
-  defp build_delivery_task(project, item, route) do
+  defp build_delivery_task(project, item, route, slot) do
     branch = branch_name_for(item)
     cfg = project.config_json || %{}
     local_mode? = cfg["delivery_mode"] == "local_branch"
     local_repo = cfg["local_repo_path"]
-    proj_env = cfg["env"] || %{}
+    proj_env = expand_slot_env(cfg["env"] || %{}, slot)
     hooks = build_effective_hooks(cfg["hooks"] || %{}, local_mode?, project.repo_slug, local_repo, project.default_branch, branch)
 
     delivery_instructions =
@@ -1048,6 +1052,26 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp already_active?(state, key) do
     Enum.any?(state.active_leases, fn {_lid, meta} -> meta.item_key == key end)
+  end
+
+  defp allocate_slot(active_leases, preferred) do
+    used = MapSet.new(active_leases, fn {_lid, meta} -> Map.get(meta, :slot) end)
+
+    if is_integer(preferred) and preferred >= 0 and not MapSet.member?(used, preferred) do
+      preferred
+    else
+      Enum.find(0..31, 0, &(not MapSet.member?(used, &1)))
+    end
+  end
+
+  defp expand_slot_env(env, slot) when is_map(env) do
+    slot_str = Integer.to_string(slot)
+
+    env
+    |> Map.new(fn {k, v} ->
+      {k, String.replace(to_string(v), "${CRESCENDO_SLOT}", slot_str)}
+    end)
+    |> Map.put("CRESCENDO_SLOT", slot_str)
   end
 
   defp write_transcript_event(state, lease_id, ev) do

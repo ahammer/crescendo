@@ -15,7 +15,7 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
   @default_command "agy"
-  @default_timeout_ms 900_000
+  @default_timeout_ms 1_800_000
 
   @impl true
   def id, do: :agy
