@@ -23,7 +23,9 @@ defmodule CrescendoMaster.Reviewer do
   @doc "Runs a real read-only cross-provider review on `diff_text` and `matrix_res` using `route`."
   @spec review(map(), WorkItem.t(), map(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def review(route, %WorkItem{} = item, matrix_res, diff_text, opts \\ []) when is_map(route) do
-    workspace = Keyword.get(opts, :workspace, System.tmp_dir!())
+    item_ws = get_in(item.metadata || %{}, ["workspace"])
+    default_ws = if is_binary(item_ws) and File.dir?(item_ws), do: item_ws, else: System.tmp_dir!()
+    workspace = Keyword.get(opts, :workspace, default_ws)
     timeout_ms = Keyword.get(opts, :timeout_ms, 180_000)
     prompt = build_review_prompt(item, matrix_res, diff_text)
 

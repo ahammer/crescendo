@@ -168,6 +168,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
     %{
       buffer: "",
       text_parts: [],
+      final_answer: nil,
       thread_id: nil,
       usage: %{input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0},
       observed_model: nil,
@@ -218,10 +219,11 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
     %{acc | thread_id: tid}
   end
 
-  defp apply_message(%{"type" => "item.completed", "item" => %{"type" => "agent_message", "text" => text}}, on_event, acc)
+  defp apply_message(%{"type" => "item.completed", "item" => %{"type" => "agent_message", "text" => text} = item}, on_event, acc)
        when is_binary(text) do
     emit(on_event, :delta, %{stream: :assistant, text: text})
-    %{acc | text_parts: [text | acc.text_parts]}
+    final = if item["phase"] == "final_answer", do: text, else: acc.final_answer
+    %{acc | text_parts: [text | acc.text_parts], final_answer: final}
   end
 
   defp apply_message(%{"type" => "turn.completed", "usage" => %{} = u}, _on_event, acc) do
@@ -252,11 +254,12 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
 
   defp finalize_acc(acc, status) do
     text = acc.text_parts |> Enum.reverse() |> Enum.join("")
+    json_candidate = acc.final_answer || List.first(acc.text_parts) || text
 
     %{
       status: status,
-      text: text,
-      structured_output: parse_possible_json(text),
+      text: acc.final_answer || text,
+      structured_output: parse_possible_json(json_candidate),
       conversation_id: acc.thread_id,
       usage: acc.usage,
       cost_usd_micro: Pricing.estimate_micro_usd(acc.observed_model || "gpt-6.2-sol", acc.usage),
