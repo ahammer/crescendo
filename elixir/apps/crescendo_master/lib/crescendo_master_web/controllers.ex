@@ -18,11 +18,11 @@ end
 
 defmodule CrescendoMasterWeb.ApiController do
   @moduledoc """
-  Strictly read-only JSON observability API (`GET /api/v1/state`, `GET /api/v1/work/:key`, `GET /api/v1/work/:key/transcript`).
+  Strictly read-only JSON observability API (`GET /api/v1/state`, `GET /api/v1/fleet`, `GET /api/v1/work/:key`, `GET /api/v1/work/:key/transcript`).
   """
   use Phoenix.Controller, formats: [:json]
 
-  alias CrescendoMaster.{Board, Governor, QuotaProbe}
+  alias CrescendoMaster.{Board, Governor, Orchestrator, QuotaProbe}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
   alias CrescendoMasterWeb.Transcript
@@ -48,6 +48,21 @@ defmodule CrescendoMasterWeb.ApiController do
     }
 
     json(conn, payload)
+  end
+
+  @spec fleet(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def fleet(conn, _params) do
+    nodes = safe_call(fn -> Enum.map(NodeRegistry.list_nodes(), &serialize_node/1) end, [])
+    leases = safe_call(fn -> LeaseManager.list_leases() end, [])
+    orch_status = safe_call(fn -> Orchestrator.status() end, %{active_leases: %{}, waiting_reasons: %{}})
+    orch_leases = Map.get(orch_status, :active_leases, %{})
+    waiting_reasons = orch_status |> Map.get(:waiting_reasons, %{}) |> serialize_waiting_reasons()
+
+    json(conn, %{
+      nodes: nodes,
+      active_leases: serialize_leases(leases, orch_leases),
+      waiting_reasons: waiting_reasons
+    })
   end
 
   @spec work_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -142,4 +157,79 @@ defmodule CrescendoMasterWeb.ApiController do
       pr_url: i.pr_url
     }
   end
+
+  defp serialize_leases(leases, orch_leases) when is_list(leases) and is_map(orch_leases) do
+    seen_ids = MapSet.new(leases, & &1.lease_id)
+
+    from_manager =
+      Enum.map(leases, fn l ->
+        serialize_lease(l, Map.get(orch_leases, l.lease_id))
+      end)
+
+    from_orch_only =
+      orch_leases
+      |> Enum.reject(fn {lease_id, _meta} -> MapSet.member?(seen_ids, lease_id) end)
+      |> Enum.map(fn {lease_id, meta} -> serialize_orch_only_lease(lease_id, meta) end)
+
+    Enum.sort_by(from_manager ++ from_orch_only, & &1.lease_id)
+  end
+
+  defp serialize_leases(_, _), do: []
+
+  defp serialize_lease(l, meta) do
+    base = %{
+      lease_id: l.lease_id,
+      node_id: l.node_id,
+      status: to_string(l.status),
+      phase: l.phase,
+      artifacts: List.wrap(l.artifacts),
+      started_at: format_datetime(l.started_at)
+    }
+
+    enrich_lease_meta(base, meta)
+  end
+
+  defp serialize_orch_only_lease(lease_id, meta) do
+    base = %{
+      lease_id: to_string(lease_id),
+      node_id: Map.get(meta, :node_id),
+      status: "running",
+      phase: "running",
+      artifacts: [],
+      started_at: format_datetime(Map.get(meta, :started_at))
+    }
+
+    enrich_lease_meta(base, meta)
+  end
+
+  defp enrich_lease_meta(base, meta) when is_map(meta) do
+    route = Map.get(meta, :route) || %{}
+    run = Map.get(meta, :run)
+
+    Map.merge(base, %{
+      item_key: Map.get(meta, :item_key),
+      project_id: Map.get(meta, :project_id),
+      run_uid: run && Map.get(run, :run_uid),
+      provider: if(route[:provider], do: to_string(route[:provider])),
+      model: route[:model]
+    })
+  end
+
+  defp enrich_lease_meta(base, _), do: base
+
+  defp serialize_waiting_reasons(reasons) when is_map(reasons) do
+    Map.new(reasons, fn {key, reason} ->
+      {to_string(key), format_reason(reason)}
+    end)
+  end
+
+  defp serialize_waiting_reasons(_), do: %{}
+
+  defp format_reason(reason) when is_binary(reason), do: reason
+  defp format_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_reason(reason), do: inspect(reason)
+
+  defp format_datetime(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+  defp format_datetime(dt) when is_binary(dt), do: dt
+  defp format_datetime(_), do: nil
 end

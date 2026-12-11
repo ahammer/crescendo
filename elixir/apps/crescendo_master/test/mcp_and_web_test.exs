@@ -4,7 +4,8 @@ defmodule CrescendoMaster.McpAndWebTest do
   import Phoenix.LiveViewTest
   import Plug.Test
 
-  alias CrescendoMaster.{Board, CLI, MCPServer}
+  alias CrescendoMaster.{Board, CLI, Governor, MCPServer, Orchestrator}
+  alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMasterWeb.Endpoint
 
   @endpoint CrescendoMasterWeb.Endpoint
@@ -97,6 +98,108 @@ defmodule CrescendoMaster.McpAndWebTest do
 
     conn_del = conn(:delete, "/api/v1/work/#{item.key}") |> Endpoint.call([])
     assert conn_del.status == 405
+  end
+
+  test "GET /api/v1/fleet returns nodes, active_leases, and waiting_reasons and rejects non-GET with 405", %{tmp: tmp} do
+    # Safe fallback when fleet processes are not started
+    conn_fallback = conn(:get, "/api/v1/fleet") |> Endpoint.call([])
+    assert conn_fallback.status == 200
+    assert Jason.decode!(conn_fallback.resp_body) == %{"nodes" => [], "active_leases" => [], "waiting_reasons" => %{}}
+
+    # Non-GET methods return 405 Method Not Allowed
+    conn_post = conn(:post, "/api/v1/fleet", %{}) |> Endpoint.call([])
+    assert conn_post.status == 405
+    assert Jason.decode!(conn_post.resp_body)["error"] == "method_not_allowed"
+
+    conn_delete = conn(:delete, "/api/v1/fleet") |> Endpoint.call([])
+    assert conn_delete.status == 405
+
+    conn_put = conn(:put, "/api/v1/fleet", %{}) |> Endpoint.call([])
+    assert conn_put.status == 405
+
+    # Start fleet processes under their registered names and verify live fleet snapshot
+    start_supervised!(NodeRegistry)
+    start_supervised!({LeaseManager, registry: NodeRegistry, artifacts_root: Path.join(tmp, "artifacts")})
+    start_supervised!({Governor, registry: NodeRegistry, slots: 2})
+
+    start_supervised!(
+      {Orchestrator,
+       state_root: tmp,
+       registry: NodeRegistry,
+       lease_manager: LeaseManager,
+       governor: Governor,
+       auto_poll: false,
+       auto_triage: false,
+       auto_verify: false}
+    )
+
+    {:ok, _} =
+      NodeRegistry.register_node(%{
+        node_id: "linux-main",
+        transport: :websocket,
+        socket_pid: self(),
+        os: "linux",
+        arch: "x86_64",
+        slots: 2,
+        priority: 100,
+        capabilities: ["linux", "gpu"]
+      })
+
+    {:ok, item_linux} =
+      Board.create_work_item(%{
+        project_id: "metalrain",
+        title: "Dispatch active Linux task",
+        platform: "linux",
+        complexity: "standard",
+        risk: "normal",
+        state: "ready"
+      })
+
+    {:ok, item_mac} =
+      Board.create_work_item(%{
+        project_id: "metalrain",
+        title: "Wait for macOS worker",
+        platform: "macos",
+        complexity: "standard",
+        risk: "normal",
+        state: "ready"
+      })
+
+    Orchestrator.poll_now()
+    _ = Orchestrator.status()
+    assert_receive {:cluster_send, "task.assign", %{"lease_id" => lease_id}}, 2_000
+
+    conn_live = conn(:get, "/api/v1/fleet") |> Endpoint.call([])
+    assert conn_live.status == 200
+    fleet = Jason.decode!(conn_live.resp_body)
+
+    assert Map.keys(fleet) |> Enum.sort() == ["active_leases", "nodes", "waiting_reasons"]
+
+    assert [
+             %{
+               "node_id" => "linux-main",
+               "os" => "linux",
+               "arch" => "x86_64",
+               "status" => "online",
+               "slots" => 2,
+               "busy_slots" => 1,
+               "priority" => 100,
+               "capabilities" => ["linux", "gpu"]
+             }
+           ] = fleet["nodes"]
+
+    assert [
+             %{
+               "lease_id" => ^lease_id,
+               "node_id" => "linux-main",
+               "status" => "running",
+               "item_key" => linux_key,
+               "project_id" => "metalrain"
+             }
+           ] = fleet["active_leases"]
+
+    assert linux_key == item_linux.key
+    assert fleet["waiting_reasons"][item_mac.key] =~ "platform=macos"
   end
 
   test "GET /api/v1/work/:key/transcript returns bounded latest run events, 404 for unknown, 405 on mutations, and renders on WorkItemLive",
