@@ -37,7 +37,7 @@ defmodule CrescendoMasterWeb.Router do
 
     match(:*, "/", ApiController, :method_not_allowed)
     match(:*, "/api/v1/state", ApiController, :method_not_allowed)
-    match(:*, "/api/v1/fleet", ApiController, :method_not_allowed)
+    match(:*, "/api/v1/fleet", ApiController, :fleet_method_not_allowed)
     match(:*, "/api/v1/work/:key", ApiController, :method_not_allowed)
     match(:*, "/api/v1/work/:key/transcript", ApiController, :method_not_allowed)
     match(:*, "/*path", ApiController, :not_found)
@@ -48,6 +48,9 @@ defmodule CrescendoMasterWeb.Endpoint do
   @moduledoc false
   use Phoenix.Endpoint, otp_app: :crescendo_master
 
+  alias CrescendoMasterWeb.{ApiController, Router}
+
+  @parser_options Plug.Parsers.init(parsers: [:urlencoded, :json], pass: ["*/*"], json_decoder: Jason)
   @session_options [
     store: :cookie,
     key: "_crescendo_v2_key",
@@ -60,8 +63,24 @@ defmodule CrescendoMasterWeb.Endpoint do
   )
 
   plug(Plug.RequestId)
-  plug(Plug.Parsers, parsers: [:urlencoded, :json], pass: ["*/*"], json_decoder: Jason)
-  plug(Plug.Head)
+  plug(:prepare_request)
   plug(Plug.Session, @session_options)
-  plug(CrescendoMasterWeb.Router)
+  plug(Router)
+
+  defp prepare_request(%{method: "GET"} = conn, _opts), do: parse_and_normalize(conn)
+
+  defp prepare_request(conn, _opts) do
+    path = Enum.map(conn.path_info, &URI.decode/1)
+
+    case Phoenix.Router.route_info(Router, conn.method, path, conn.host) do
+      %{plug: ApiController, plug_opts: :fleet_method_not_allowed} -> conn
+      _ -> parse_and_normalize(conn)
+    end
+  end
+
+  defp parse_and_normalize(conn) do
+    conn
+    |> Plug.Parsers.call(@parser_options)
+    |> Plug.Head.call([])
+  end
 end

@@ -65,6 +65,13 @@ defmodule CrescendoMasterWeb.ApiController do
     })
   end
 
+  @spec fleet_method_not_allowed(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def fleet_method_not_allowed(conn, params) do
+    conn
+    |> put_resp_header("allow", "GET")
+    |> method_not_allowed(params)
+  end
+
   @spec work_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def work_item(conn, %{"key" => key}) do
     case Board.get_work_item(key, preload: true) do

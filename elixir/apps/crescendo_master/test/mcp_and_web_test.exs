@@ -100,22 +100,11 @@ defmodule CrescendoMaster.McpAndWebTest do
     assert conn_del.status == 405
   end
 
-  test "GET /api/v1/fleet returns nodes, active_leases, and waiting_reasons and rejects non-GET with 405", %{tmp: tmp} do
+  test "GET /api/v1/fleet returns nodes, active_leases, and waiting_reasons", %{tmp: tmp} do
     # Safe fallback when fleet processes are not started
     conn_fallback = conn(:get, "/api/v1/fleet") |> Endpoint.call([])
     assert conn_fallback.status == 200
     assert Jason.decode!(conn_fallback.resp_body) == %{"nodes" => [], "active_leases" => [], "waiting_reasons" => %{}}
-
-    # Non-GET methods return 405 Method Not Allowed
-    conn_post = conn(:post, "/api/v1/fleet", %{}) |> Endpoint.call([])
-    assert conn_post.status == 405
-    assert Jason.decode!(conn_post.resp_body)["error"] == "method_not_allowed"
-
-    conn_delete = conn(:delete, "/api/v1/fleet") |> Endpoint.call([])
-    assert conn_delete.status == 405
-
-    conn_put = conn(:put, "/api/v1/fleet", %{}) |> Endpoint.call([])
-    assert conn_put.status == 405
 
     # Start fleet processes under their registered names and verify live fleet snapshot
     start_supervised!(NodeRegistry)
@@ -200,6 +189,35 @@ defmodule CrescendoMaster.McpAndWebTest do
 
     assert linux_key == item_linux.key
     assert fleet["waiting_reasons"][item_mac.key] =~ "platform=macos"
+  end
+
+  test "/api/v1/fleet rejects non-GET methods with 405 and advertises GET" do
+    for method <- [:post, :delete, :put, :patch, :options] do
+      response = conn(method, "/api/v1/fleet") |> Endpoint.call([])
+      assert response.status == 405
+      assert Plug.Conn.get_resp_header(response, "allow") == ["GET"]
+      assert Jason.decode!(response.resp_body)["error"] == "method_not_allowed"
+    end
+  end
+
+  test "HEAD /api/v1/fleet returns 405 without a response body" do
+    for path <- ["/api/v1/fleet", "/api/v1/%66leet"] do
+      response = conn(:head, path) |> Endpoint.call([])
+      assert response.status == 405
+      assert Plug.Conn.get_resp_header(response, "allow") == ["GET"]
+      assert response.resp_body == ""
+    end
+
+    assert (conn(:head, "/api/v1/state") |> Endpoint.call([])).status == 200
+  end
+
+  test "/api/v1/fleet rejects POST before parsing its request body" do
+    response =
+      conn(:post, "/api/v1/fleet", "{")
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> Endpoint.call([])
+
+    assert response.status == 405
   end
 
   test "GET /api/v1/work/:key/transcript returns bounded latest run events, 404 for unknown, 405 on mutations, and renders on WorkItemLive",

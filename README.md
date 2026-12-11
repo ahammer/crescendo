@@ -60,6 +60,10 @@ mix dialyzer
    crescendo-worker mcp /path/to/worker.yml
    ```
 
+On the observability port (`4280` by default), `GET /api/v1/fleet` returns a read-only JSON
+snapshot with `nodes`, `active_leases`, and `waiting_reasons`. Other methods return
+`405 Method Not Allowed` with the `Allow: GET` header.
+
 ## License
 
 [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
