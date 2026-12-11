@@ -18,13 +18,14 @@ end
 
 defmodule CrescendoMasterWeb.ApiController do
   @moduledoc """
-  Strictly read-only JSON observability API (`GET /api/v1/state`, `GET /api/v1/work/:key`).
+  Strictly read-only JSON observability API (`GET /api/v1/state`, `GET /api/v1/work/:key`, `GET /api/v1/work/:key/transcript`).
   """
   use Phoenix.Controller, formats: [:json]
 
   alias CrescendoMaster.{Board, Governor, QuotaProbe}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
+  alias CrescendoMasterWeb.Transcript
 
   @spec state(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def state(conn, _params) do
@@ -77,6 +78,23 @@ defmodule CrescendoMasterWeb.ApiController do
                 results: Enum.map(m.results || [], &%{platform: &1.platform, status: &1.status, node_id: &1.node_id})
               }
             end)
+        })
+    end
+  end
+
+  @spec transcript(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def transcript(conn, %{"key" => key}) do
+    case Board.get_work_item(key, preload: true) do
+      nil ->
+        conn |> put_status(404) |> json(%{error: "not_found"})
+
+      item ->
+        snap = Transcript.for_work_item(item)
+
+        json(conn, %{
+          key: item.key,
+          run_uid: snap.run_uid,
+          events: snap.events
         })
     end
   end

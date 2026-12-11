@@ -138,12 +138,19 @@ defmodule CrescendoMasterWeb.WorkItemLive do
   use Phoenix.LiveView
 
   alias CrescendoMaster.Board
+  alias CrescendoMasterWeb.Transcript
 
   @impl true
   def mount(%{"key" => key}, _session, socket) do
-    item = Board.get_work_item(key, preload: true)
-    {:ok, assign(socket, item: item, key: key)}
+    if connected?(socket) and Process.whereis(CrescendoMaster.PubSub) do
+      Phoenix.PubSub.subscribe(CrescendoMaster.PubSub, "crescendo:updates")
+    end
+
+    {:ok, load_item(socket, key)}
   end
+
+  @impl true
+  def handle_info(_event, socket), do: {:noreply, load_item(socket, socket.assigns.key)}
 
   @impl true
   def render(assigns) do
@@ -227,11 +234,84 @@ defmodule CrescendoMasterWeb.WorkItemLive do
         </table>
       </div>
 
+      <div class="card" style="margin-bottom: 16px;">
+        <h3>
+          Transcript
+          <%= if @transcript.run_uid do %>
+            <span class="badge"><%= @transcript.run_uid %></span>
+          <% end %>
+        </h3>
+        <%= if @transcript.events == [] do %>
+          <div class="muted">No transcript events recorded yet.</div>
+        <% else %>
+          <div style="max-height: 280px; overflow-y: auto;">
+            <table>
+              <thead><tr><th>Time</th><th>Kind</th><th>Detail</th></tr></thead>
+              <tbody>
+                <%= for ev <- @transcript.events do %>
+                  <tr>
+                    <td class="muted"><%= event_timestamp(ev) %></td>
+                    <td><span class="badge"><%= event_kind(ev) %></span></td>
+                    <td><code><%= event_summary(ev) %></code></td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+        <% end %>
+      </div>
+
       <div class="card">
         <h3>Workpad</h3>
         <pre><%= @item.workpad %></pre>
       </div>
     <% end %>
     """
+  end
+
+  defp load_item(socket, key) do
+    item = Board.get_work_item(key, preload: true)
+    transcript = if item, do: Transcript.for_work_item(item), else: %{run_uid: nil, events: []}
+    assign(socket, item: item, key: key, transcript: transcript)
+  end
+
+  defp event_timestamp(%{"timestamp" => ts}) when is_binary(ts), do: ts
+  defp event_timestamp(%{"ts" => ts}) when is_binary(ts), do: ts
+  defp event_timestamp(_), do: "-"
+
+  defp event_kind(%{"kind" => kind}) when is_binary(kind), do: kind
+  defp event_kind(%{"type" => type}) when is_binary(type), do: type
+  defp event_kind(%{"event" => ev}) when is_binary(ev), do: ev
+  defp event_kind(_), do: "event"
+
+  defp event_summary(%{"payload" => payload}) when is_map(payload), do: payload_summary(payload)
+  defp event_summary(%{"text" => text}) when is_binary(text) and text != "", do: truncate(text)
+  defp event_summary(%{"message" => msg}) when is_binary(msg) and msg != "", do: truncate(msg)
+
+  defp event_summary(ev) when is_map(ev) do
+    ev
+    |> Map.drop(["timestamp", "ts", "kind", "type", "event"])
+    |> Jason.encode!()
+    |> truncate()
+  end
+
+  defp event_summary(other), do: other |> Jason.encode!() |> truncate()
+
+  defp payload_summary(%{"text" => text}) when is_binary(text) and text != "", do: truncate(text)
+
+  defp payload_summary(%{"name" => name, "arguments" => args}) when is_binary(name) and not is_nil(args) do
+    truncate("#{name} #{Jason.encode!(args)}")
+  end
+
+  defp payload_summary(%{"name" => name}) when is_binary(name) and name != "", do: truncate(name)
+  defp payload_summary(%{"reason" => reason}) when is_binary(reason) and reason != "", do: truncate(reason)
+  defp payload_summary(payload), do: payload |> Jason.encode!() |> truncate()
+
+  defp truncate(str) do
+    if String.length(str) > 200 do
+      String.slice(str, 0, 200) <> "..."
+    else
+      str
+    end
   end
 end

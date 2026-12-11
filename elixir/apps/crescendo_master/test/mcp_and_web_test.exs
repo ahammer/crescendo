@@ -1,9 +1,13 @@
 defmodule CrescendoMaster.McpAndWebTest do
   use CrescendoMaster.DataCase, async: false
+  import Phoenix.ConnTest, only: [build_conn: 0, get: 2]
+  import Phoenix.LiveViewTest
   import Plug.Test
 
   alias CrescendoMaster.{Board, CLI, MCPServer}
   alias CrescendoMasterWeb.Endpoint
+
+  @endpoint CrescendoMasterWeb.Endpoint
 
   setup do
     tmp = Path.join(System.tmp_dir!(), "crescendo_mcp_web_#{System.unique_integer([:positive])}")
@@ -93,6 +97,92 @@ defmodule CrescendoMaster.McpAndWebTest do
 
     conn_del = conn(:delete, "/api/v1/work/#{item.key}") |> Endpoint.call([])
     assert conn_del.status == 405
+  end
+
+  test "GET /api/v1/work/:key/transcript returns bounded latest run events, 404 for unknown, 405 on mutations, and renders on WorkItemLive",
+       %{tmp: tmp} do
+    {:ok, item} = Board.create_work_item(%{project_id: "metalrain", title: "Stream transcript events"})
+
+    # Unknown work item returns 404
+    conn_unknown = conn(:get, "/api/v1/work/CR-9999/transcript") |> Endpoint.call([])
+    assert conn_unknown.status == 404
+
+    # Non-GET methods return 405
+    assert (conn(:post, "/api/v1/work/#{item.key}/transcript", %{}) |> Endpoint.call([])).status == 405
+    assert (conn(:delete, "/api/v1/work/#{item.key}/transcript") |> Endpoint.call([])).status == 405
+
+    # No runs yet -> 200 with run_uid: nil and events: []
+    conn_empty = conn(:get, "/api/v1/work/#{item.key}/transcript") |> Endpoint.call([])
+    assert conn_empty.status == 200
+    assert Jason.decode!(conn_empty.resp_body) == %{"key" => item.key, "run_uid" => nil, "events" => []}
+
+    # Older run with missing transcript file -> 200 with events: []
+    missing_path = Path.join(tmp, "missing_run.jsonl")
+
+    {:ok, run_old} =
+      Board.create_run(%{
+        run_uid: "run_older",
+        work_item_id: item.id,
+        project_id: item.project_id,
+        node_id: "linux-main",
+        node_os: "linux",
+        role: "author",
+        provider: "agy",
+        pool_id: "agy:gemini",
+        model: "gemini-4-carbon-medium",
+        transcript_path: missing_path,
+        started_at: ~U[2026-12-11 01:00:00.000000Z]
+      })
+
+    conn_missing = conn(:get, "/api/v1/work/#{item.key}/transcript") |> Endpoint.call([])
+    assert conn_missing.status == 200
+    assert Jason.decode!(conn_missing.resp_body) == %{"key" => item.key, "run_uid" => run_old.run_uid, "events" => []}
+
+    # Latest run with 225 JSONL events -> bounded to the last 200 decoded events
+    transcript_path = Path.join(tmp, "run_latest.jsonl")
+
+    lines =
+      for idx <- 1..225 do
+        Jason.encode!(%{
+          "kind" => if(rem(idx, 2) == 0, do: "tool_call", else: "delta"),
+          "provider" => "agy",
+          "timestamp" => "2026-12-11T02:00:00Z",
+          "payload" => %{"text" => "transcript_step_#{idx}"}
+        })
+      end
+
+    File.write!(transcript_path, Enum.join(lines, "\n") <> "\n{malformed_trailing_line\n")
+
+    {:ok, run_latest} =
+      Board.create_run(%{
+        run_uid: "run_latest",
+        work_item_id: item.id,
+        project_id: item.project_id,
+        node_id: "linux-main",
+        node_os: "linux",
+        role: "author",
+        provider: "agy",
+        pool_id: "agy:gemini",
+        model: "gemini-4-carbon-medium",
+        transcript_path: transcript_path,
+        started_at: ~U[2026-12-11 02:00:00.000000Z]
+      })
+
+    conn_transcript = conn(:get, "/api/v1/work/#{item.key}/transcript") |> Endpoint.call([])
+    assert conn_transcript.status == 200
+    payload = Jason.decode!(conn_transcript.resp_body)
+    assert payload["key"] == item.key
+    assert payload["run_uid"] == run_latest.run_uid
+    assert length(payload["events"]) == 200
+    assert hd(payload["events"])["payload"]["text"] == "transcript_step_26"
+    assert List.last(payload["events"])["payload"]["text"] == "transcript_step_225"
+
+    # WorkItemLive renders recent transcript events
+    {:ok, _view, html} = live(build_conn(), "/work/#{item.key}")
+    assert html =~ "Transcript"
+    assert html =~ run_latest.run_uid
+    assert html =~ "transcript_step_225"
+    refute html =~ "transcript_step_10<"
   end
 
   test "CLI provisions mTLS CA, server cert, and worker bundle", %{tmp: tmp} do
