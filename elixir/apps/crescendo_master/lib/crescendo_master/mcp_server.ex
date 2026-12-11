@@ -11,6 +11,7 @@ defmodule CrescendoMaster.MCPServer do
   alias CrescendoMaster.{Board, Council, Governor, QuotaProbe}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
+  alias CrescendoMasterWeb.Transcript
 
   @doc "Runs a local stdio MCP server loop against `state_root`."
   @spec run_stdio(Path.t(), keyword()) :: :ok | {:error, term()}
@@ -73,6 +74,10 @@ defmodule CrescendoMaster.MCPServer do
   def handle(_, state), do: {JsonRpc.error(nil, -32_600, "invalid request"), state}
 
   @doc "Returns the complete list of MCP tool schemas."
+  @spec list_tools() :: [map()]
+  def list_tools, do: tool_specs()
+
+  @doc "Returns the complete list of MCP tool schemas."
   @spec tool_specs() :: [map()]
   def tool_specs do
     [
@@ -113,6 +118,16 @@ defmodule CrescendoMaster.MCPServer do
         true,
         %{
           "key" => %{"type" => "string"}
+        },
+        ["key"]
+      ),
+      tool(
+        "crescendo_work_transcript",
+        "Read bounded recent JSONL transcript events and latest run metadata for a work item.",
+        true,
+        %{
+          "key" => %{"type" => "string"},
+          "limit" => %{"type" => "integer"}
         },
         ["key"]
       ),
@@ -224,6 +239,27 @@ defmodule CrescendoMaster.MCPServer do
     end
   end
 
+  defp call_tool("crescendo_work_transcript", %{"key" => key} = args, _state) do
+    case Board.get_work_item(key, preload: true) do
+      nil ->
+        {:error, "work item not found"}
+
+      item ->
+        limit = normalize_transcript_limit(args["limit"])
+        snap = Transcript.latest_for_item(item, limit)
+
+        {:ok,
+         %{
+           work_item: item.key,
+           run_uid: snap.run_uid,
+           status: snap.status,
+           provider: snap.provider,
+           model: snap.model,
+           events: snap.events
+         }}
+    end
+  end
+
   defp call_tool("crescendo_scorecard_summary", args, _state) do
     {:ok, Board.cycle_summary(hours: args["hours"] || 24)}
   end
@@ -330,6 +366,9 @@ defmodule CrescendoMaster.MCPServer do
   defp call_tool(unknown, _args, _state), do: {:error, "unknown tool or invalid arguments: #{unknown}"}
 
   defp state_root(state), do: Map.get(state, :state_root) || Application.get_env(:crescendo_master, :state_root, System.tmp_dir!())
+
+  defp normalize_transcript_limit(limit) when is_integer(limit) and limit > 0, do: min(limit, 200)
+  defp normalize_transcript_limit(_limit), do: 50
 
   defp safe_call(fun, fallback) do
     fun.()

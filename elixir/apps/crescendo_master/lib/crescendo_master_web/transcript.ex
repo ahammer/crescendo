@@ -12,15 +12,37 @@ defmodule CrescendoMasterWeb.Transcript do
           events: [term()]
         }
 
+  @type latest_snapshot :: %{
+          run_uid: String.t() | nil,
+          status: String.t() | nil,
+          provider: String.t() | nil,
+          model: String.t() | nil,
+          events: [term()]
+        }
+
   @doc "Returns `%{run_uid, events}` from the latest run of `item`, bounded to the last `limit` decoded events."
   @spec for_work_item(WorkItem.t(), pos_integer()) :: snapshot()
   def for_work_item(%WorkItem{} = item, limit \\ @default_limit) when is_integer(limit) and limit > 0 do
+    item
+    |> latest_for_item(limit)
+    |> Map.take([:run_uid, :events])
+  end
+
+  @doc "Returns latest run metadata (`run_uid`, `status`, `provider`, `model`) and up to `limit` decoded events for `item`."
+  @spec latest_for_item(WorkItem.t(), pos_integer()) :: latest_snapshot()
+  def latest_for_item(%WorkItem{} = item, limit \\ @default_limit) when is_integer(limit) and limit > 0 do
     case latest_run(item.runs || []) do
       nil ->
-        %{run_uid: nil, events: []}
+        %{run_uid: nil, status: nil, provider: nil, model: nil, events: []}
 
-      %Run{run_uid: run_uid, transcript_path: path} ->
-        %{run_uid: run_uid, events: read_jsonl(path, limit)}
+      %Run{run_uid: run_uid, status: status, provider: provider, model: model, transcript_path: path} ->
+        %{
+          run_uid: run_uid,
+          status: status,
+          provider: provider,
+          model: model,
+          events: read_jsonl(path, limit)
+        }
     end
   end
 

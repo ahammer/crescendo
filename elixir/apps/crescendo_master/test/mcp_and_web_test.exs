@@ -78,6 +78,137 @@ defmodule CrescendoMaster.McpAndWebTest do
     assert denied["result"]["isError"] == true
   end
 
+  test "MCPServer crescendo_work_transcript exposes schema, returns bounded run events, and errors on unknown key", %{tmp: tmp} do
+    transcript_tool = Enum.find(MCPServer.list_tools(), &(&1["name"] == "crescendo_work_transcript"))
+    assert transcript_tool != nil
+    assert transcript_tool["inputSchema"]["required"] == ["key"]
+    assert transcript_tool["inputSchema"]["properties"]["key"]["type"] == "string"
+    assert transcript_tool["inputSchema"]["properties"]["limit"]["type"] == "integer"
+
+    {:ok, item} = Board.create_work_item(%{project_id: "metalrain", title: "MCP transcript item"})
+    st = %{initialized: true, operator: false, state_root: tmp}
+
+    # Unknown key returns an error
+    {missing_reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 10,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_work_transcript", "arguments" => %{"key" => "CR-999999"}}
+        },
+        st
+      )
+
+    assert missing_reply["result"]["isError"] == true
+    assert hd(missing_reply["result"]["content"])["text"] == "work item not found"
+
+    # Item without runs returns nil metadata and empty events
+    {empty_reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 11,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_work_transcript", "arguments" => %{"key" => item.key}}
+        },
+        st
+      )
+
+    assert empty_reply["result"]["isError"] == false
+    empty_sc = empty_reply["result"]["structuredContent"]
+    assert empty_sc.work_item == item.key
+    assert empty_sc.run_uid == nil
+    assert empty_sc.status == nil
+    assert empty_sc.provider == nil
+    assert empty_sc.model == nil
+    assert empty_sc.events == []
+
+    # Create a run with 225 events to test default (50), custom (5), and max cap (200)
+    transcript_path = Path.join(tmp, "mcp_run.jsonl")
+
+    lines =
+      for idx <- 1..225 do
+        Jason.encode!(%{"seq" => idx, "kind" => "delta"})
+      end
+
+    File.write!(transcript_path, Enum.join(lines, "\n") <> "\n")
+
+    {:ok, run} =
+      Board.create_run(%{
+        run_uid: "run_mcp_1",
+        work_item_id: item.id,
+        project_id: item.project_id,
+        node_id: "linux-main",
+        node_os: "linux",
+        role: "author",
+        provider: "agy",
+        pool_id: "agy:gemini",
+        model: "gemini-4-carbon-medium",
+        status: "succeeded",
+        transcript_path: transcript_path,
+        started_at: ~U[2026-12-11 03:00:00.000000Z]
+      })
+
+    # Default limit = 50
+    {default_reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 12,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_work_transcript", "arguments" => %{"key" => item.key}}
+        },
+        st
+      )
+
+    assert default_reply["result"]["isError"] == false
+    default_sc = default_reply["result"]["structuredContent"]
+    assert default_sc.work_item == item.key
+    assert default_sc.run_uid == run.run_uid
+    assert default_sc.status == "succeeded"
+    assert default_sc.provider == "agy"
+    assert default_sc.model == "gemini-4-carbon-medium"
+    assert length(default_sc.events) == 50
+    assert hd(default_sc.events)["seq"] == 176
+    assert List.last(default_sc.events)["seq"] == 225
+
+    # Custom limit = 5
+    {custom_reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 13,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_work_transcript", "arguments" => %{"key" => item.key, "limit" => 5}}
+        },
+        st
+      )
+
+    assert custom_reply["result"]["isError"] == false
+    custom_events = custom_reply["result"]["structuredContent"].events
+    assert length(custom_events) == 5
+    assert Enum.map(custom_events, & &1["seq"]) == [221, 222, 223, 224, 225]
+
+    # Limit > 200 is capped at 200
+    {capped_reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 14,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_work_transcript", "arguments" => %{"key" => item.key, "limit" => 999}}
+        },
+        st
+      )
+
+    assert capped_reply["result"]["isError"] == false
+    capped_events = capped_reply["result"]["structuredContent"].events
+    assert length(capped_events) == 200
+    assert hd(capped_events)["seq"] == 26
+    assert List.last(capped_events)["seq"] == 225
+  end
+
   test "Public dashboard and API are strictly read-only (200 on GET, 405 on mutations)" do
     {:ok, item} = Board.create_work_item(%{project_id: "metalrain", title: "Observe dashboard"})
 
