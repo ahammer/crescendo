@@ -58,7 +58,7 @@ defmodule CrescendoMaster.ReviewPolicy do
           {:allow_merge, map()} | {:request_changes, [String.t()]} | {:hold, String.t()}
   def evaluate_merge_gate(%Project{} = project, %WorkItem{} = item, reviews, matrix) do
     sha = item.pr_head_sha
-    matching_reviews = Enum.filter(reviews, &(&1.pr_head_sha == sha))
+    matching_reviews = latest_reviews_for_sha(reviews, sha)
     required = required_reviewers(item)
     author_family = Atom.to_string(Catalog.family_of(item.author_model, item.author_provider))
 
@@ -85,6 +85,13 @@ defmodule CrescendoMaster.ReviewPolicy do
            skipped_platforms: skipped_platforms(matrix)
          }}
     end
+  end
+
+  defp latest_reviews_for_sha(reviews, sha) do
+    reviews
+    |> Enum.filter(&(&1.pr_head_sha == sha))
+    |> Enum.reduce(%{}, fn r, acc -> Map.put(acc, {r.provider, r.family}, r) end)
+    |> Map.values()
   end
 
   defp review_blockers(reviews) do

@@ -58,6 +58,7 @@ defmodule CrescendoMaster.Orchestrator do
       active_leases: %{},
       triaging_keys: MapSet.new(),
       verifying_keys: MapSet.new(),
+      held_verifications: %{},
       waiting_reasons: %{},
       live_transcripts: %{}
     }
@@ -96,6 +97,24 @@ defmodule CrescendoMaster.Orchestrator do
   def handle_info({:triage_done, key}, state) do
     broadcast({:board_updated, key})
     {:noreply, %{state | triaging_keys: MapSet.delete(state.triaging_keys, key)}}
+  end
+
+  def handle_info({:verify_done, key, sha, outcome}, state) do
+    broadcast({:board_updated, key})
+
+    held =
+      case outcome do
+        {:held_permanent, _reason} ->
+          Map.put(state.held_verifications, key, %{sha: sha, retry_after: :on_sha_change})
+
+        {:held_transient, _reason} ->
+          Map.put(state.held_verifications, key, %{sha: sha, retry_after: System.monotonic_time(:millisecond) + 60_000})
+
+        _ ->
+          Map.delete(state.held_verifications, key)
+      end
+
+    {:noreply, %{state | verifying_keys: MapSet.delete(state.verifying_keys, key), held_verifications: held}}
   end
 
   def handle_info({:verify_done, key}, state) do
@@ -200,28 +219,55 @@ defmodule CrescendoMaster.Orchestrator do
   defp maybe_verify_project(%{auto_verify: false} = state, _project), do: state
 
   defp maybe_verify_project(state, project) do
+    now = System.monotonic_time(:millisecond)
+
     verifying =
       Board.list_work_items(project_id: project.id, state: "verifying", limit: 10)
-      |> Enum.reject(&MapSet.member?(state.verifying_keys, &1.key))
+      |> Enum.reject(fn item ->
+        MapSet.member?(state.verifying_keys, item.key) or verification_held?(state.held_verifications, item, now)
+      end)
 
     Enum.reduce(verifying, state, fn item, acc ->
       parent = self()
+      sha = item.pr_head_sha || "HEAD"
       opts = [registry: acc.registry, lease_manager: acc.lease_manager, quota_probe: acc.quota_probe, perform_merge: true]
 
       {:ok, _} =
         Task.Supervisor.start_child(acc.bg_sup, fn ->
-          try do
-            Logger.info("Auto-verifying #{item.key} (sha=#{item.pr_head_sha || "HEAD"})")
-            _ = verify_and_review(item, opts)
-          rescue
-            e -> Logger.error("Verification crashed for #{item.key}: #{Exception.message(e)}")
-          after
-            send(parent, {:verify_done, item.key})
-          end
+          outcome =
+            try do
+              Logger.info("Auto-verifying #{item.key} (sha=#{sha})")
+
+              case verify_and_review(item, opts) do
+                {:ok, %{decision: :held, reason: reason}} ->
+                  if String.contains?(reason, "autopilot_merge is disabled"),
+                    do: {:held_permanent, reason},
+                    else: {:held_transient, reason}
+
+                {:ok, %{decision: dec}} ->
+                  dec
+              end
+            rescue
+              e ->
+                Logger.error("Verification crashed for #{item.key}: #{Exception.message(e)}")
+                {:held_transient, Exception.message(e)}
+            end
+
+          send(parent, {:verify_done, item.key, sha, outcome})
         end)
 
       %{acc | verifying_keys: MapSet.put(acc.verifying_keys, item.key)}
     end)
+  end
+
+  defp verification_held?(held_map, item, now) do
+    sha = item.pr_head_sha || "HEAD"
+
+    case Map.get(held_map, item.key) do
+      %{sha: ^sha, retry_after: :on_sha_change} -> true
+      %{sha: ^sha, retry_after: ts} when is_integer(ts) -> now < ts
+      _ -> false
+    end
   end
 
   defp maybe_dispatch_item(state, project, %WorkItem{} = item) do
@@ -410,17 +456,24 @@ defmodule CrescendoMaster.Orchestrator do
   end
 
   @doc "Runs best-effort 3-OS verification matrix + tiered cross-provider review + optional auto-merge for a PR/branch work item."
-  @spec verify_and_review(WorkItem.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  @spec verify_and_review(WorkItem.t(), keyword()) :: {:ok, map()}
   def verify_and_review(%WorkItem{} = item, opts \\ []) do
     project = Board.get_project(item.project_id)
     sha = item.pr_head_sha || "HEAD"
     {:ok, matrix_res} = run_project_matrix(project, item, sha, opts)
     quota_status = safe_quota_status(Keyword.get(opts, :quota_probe, QuotaProbe))
-    {:ok, reviewer_routes} = ReviewPolicy.plan_reviewers(item, Keyword.put_new(opts, :pool_states, quota_status.pool_states))
-    diff_text = fetch_diff_for_review(project, item)
-    runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
-    reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, opts)
-    apply_merge_gate(project, item, reviews, matrix_res, opts)
+
+    case ReviewPolicy.plan_reviewers(item, Keyword.put_new(opts, :pool_states, quota_status.pool_states)) do
+      {:ok, reviewer_routes} ->
+        diff_text = fetch_diff_for_review(project, item)
+        runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
+        reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, opts)
+        apply_merge_gate(project, item, reviews, matrix_res, opts)
+
+      {:wait, reason} ->
+        _ = Board.append_workpad(item, "Verification/review deferred (all reviewer pools waiting): #{reason}")
+        {:ok, %{decision: :held, reason: reason, matrix: matrix_res, reviews: []}}
+    end
   end
 
   defp run_project_matrix(project, item, sha, opts) do
@@ -448,36 +501,67 @@ defmodule CrescendoMaster.Orchestrator do
   end
 
   defp execute_reviews(routes, item, sha, matrix_res, runner, opts) when is_function(runner, 3) do
-    author_fam = to_string(Catalog.family_of(item.author_model, item.author_provider))
+    author_fam_atom = Catalog.family_of(item.author_model, item.author_provider)
+    author_fam = Atom.to_string(author_fam_atom)
     quota_probe = Keyword.get(opts, :quota_probe, QuotaProbe)
 
     Enum.flat_map(routes, fn route ->
-      case runner.(route, item, matrix_res) do
-        {:ok, verdict_map} ->
-          record_review_run(item, route, verdict_map["_run_meta"], quota_probe)
-
-          {:ok, rec} =
-            Board.record_review(%{
-              work_item_id: item.id,
-              pr_head_sha: sha,
-              provider: Atom.to_string(route.provider),
-              model: route.model,
-              family: Atom.to_string(route.family),
-              distinct_family: Atom.to_string(route.family) != author_fam,
-              verdict: verdict_map["verdict"] || "approve",
-              summary: verdict_map["summary"] || "",
-              findings: Map.delete(verdict_map, "_run_meta")
-            })
-
+      case run_single_review(route, item, sha, matrix_res, runner, author_fam, quota_probe) do
+        {:ok, rec} ->
           [rec]
 
         {:error, _reason} ->
-          []
+          try_fallback_review(route, author_fam_atom, item, sha, matrix_res, runner, author_fam, quota_probe, opts)
       end
     end)
   end
 
   defp execute_reviews(_routes, _item, _sha, _matrix_res, _runner, _opts), do: []
+
+  defp run_single_review(route, item, sha, matrix_res, runner, author_fam, quota_probe) do
+    case runner.(route, item, matrix_res) do
+      {:ok, verdict_map} ->
+        record_review_run(item, route, verdict_map["_run_meta"], quota_probe)
+
+        {:ok, rec} =
+          Board.record_review(%{
+            work_item_id: item.id,
+            pr_head_sha: sha,
+            provider: Atom.to_string(route.provider),
+            model: route.model,
+            family: Atom.to_string(route.family),
+            distinct_family: Atom.to_string(route.family) != author_fam,
+            verdict: verdict_map["verdict"] || "approve",
+            summary: verdict_map["summary"] || "",
+            findings: Map.delete(verdict_map, "_run_meta")
+          })
+
+        {:ok, rec}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp try_fallback_review(failed_route, author_fam_atom, item, sha, matrix_res, runner, author_fam, quota_probe, opts) do
+    quota_status = safe_quota_status(quota_probe)
+    profile = %{"complexity" => item.complexity || "standard", "risk" => item.risk || "normal"}
+    exclude = Enum.uniq([author_fam_atom, failed_route.family])
+    fb_opts = Keyword.merge(opts, pool_states: quota_status.pool_states, exclude_families: exclude)
+
+    case Resolver.resolve(profile, :reviewer, {item.key, :review_error_fallback}, fb_opts) do
+      {:ok, fb_route} ->
+        Logger.info("Retrying #{item.key} review on fallback reviewer #{fb_route.provider}/#{fb_route.model}")
+
+        case run_single_review(fb_route, item, sha, matrix_res, runner, author_fam, quota_probe) do
+          {:ok, rec} -> [rec]
+          {:error, _} -> []
+        end
+
+      _ ->
+        []
+    end
+  end
 
   defp record_review_run(item, route, %{usage: u, cost_usd_micro: cost}, quota_probe) do
     if cost > 0, do: safe_record_spend(quota_probe, route.pool_id, cost)
@@ -690,6 +774,7 @@ defmodule CrescendoMaster.Orchestrator do
       %{
         platform: to_string(t["platform"] || t[:platform] || "linux"),
         command: cmd,
+        display_command: raw_cmd,
         requires: List.wrap(t["requires"] || t[:requires] || [])
       }
     end)

@@ -37,13 +37,22 @@ defmodule CrescendoCore.Runtime.ProcessControl do
         {:error, {:executable_not_found, executable}}
 
       exe_path ->
-        port_opts = build_port_opts(args, opts)
-        port = Port.open({:spawn_executable, String.to_charlist(exe_path)}, port_opts)
+        {spawn_exe, spawn_args} = maybe_wrap_null_stdin(exe_path, args, opts)
+        port_opts = build_port_opts(spawn_args, opts)
+        port = Port.open({:spawn_executable, String.to_charlist(spawn_exe)}, port_opts)
         protect(port)
         {:ok, port}
     end
   rescue
     error -> {:error, {:port_open_failed, Exception.message(error)}}
+  end
+
+  defp maybe_wrap_null_stdin(exe_path, args, opts) do
+    if Keyword.get(opts, :stdin) == :null and platform() != :windows and File.regular?("/bin/sh") do
+      {"/bin/sh", ["-c", ~s(exec "$@" </dev/null), "_", exe_path | args]}
+    else
+      {exe_path, args}
+    end
   end
 
   @doc "Runs a command to completion with a timeout and optional max output bytes, cleaning up the whole tree on exit/timeout."

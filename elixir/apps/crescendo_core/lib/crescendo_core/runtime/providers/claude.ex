@@ -53,7 +53,12 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
       session_id: session.session_id
     })
 
-    case ProcessControl.open_port(session.command, args, cd: session.workspace, env: session.env, stderr_to_stdout: true) do
+    case ProcessControl.open_port(session.command, args,
+           cd: session.workspace,
+           env: session.env,
+           stderr_to_stdout: true,
+           stdin: :null
+         ) do
       {:ok, port} ->
         session = %{session | active_port: port}
 

@@ -47,28 +47,38 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
   def run_turn(session, prompt, opts \\ []) when is_binary(prompt) do
     on_event = Keyword.get(opts, :on_event, fn _ -> :ok end)
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
-    args = build_exec_args(session, prompt, opts)
+    schema_path = maybe_write_schema_file(Keyword.get(opts, :json_schema))
+    args = build_exec_args(session, prompt, Keyword.put(opts, :schema_path, schema_path))
 
     emit(on_event, :turn_started, %{
       model: Keyword.get(opts, :model, session.model),
       effort: Keyword.get(opts, :effort, session.effort)
     })
 
-    case ProcessControl.open_port(session.command, args, cd: session.workspace, env: session.env, stderr_to_stdout: true) do
-      {:ok, port} ->
-        session = %{session | active_port: port}
+    try do
+      case ProcessControl.open_port(session.command, args,
+             cd: session.workspace,
+             env: session.env,
+             stderr_to_stdout: true,
+             stdin: :null
+           ) do
+        {:ok, port} ->
+          session = %{session | active_port: port}
 
-        try do
-          result = stream_turn(port, on_event, System.monotonic_time(:millisecond) + timeout_ms, initial_acc())
-          updated = %{session | active_port: nil, thread_id: result.conversation_id || session.thread_id}
-          emit(on_event, :turn_completed, result)
-          {:ok, result, updated}
-        after
-          ProcessControl.stop(port)
-        end
+          try do
+            result = stream_turn(port, on_event, System.monotonic_time(:millisecond) + timeout_ms, initial_acc())
+            updated = %{session | active_port: nil, thread_id: result.conversation_id || session.thread_id}
+            emit(on_event, :turn_completed, result)
+            {:ok, result, updated}
+          after
+            ProcessControl.stop(port)
+          end
 
-      {:error, reason} ->
-        {:error, reason}
+        {:error, reason} ->
+          {:error, reason}
+      end
+    after
+      if is_binary(schema_path), do: File.rm(schema_path)
     end
   end
 
@@ -131,6 +141,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
     model = Keyword.get(opts, :model, session.model)
     effort = Keyword.get(opts, :effort, session.effort)
     mode = Keyword.get(opts, :mode, session.mode)
+    schema_path = Keyword.get(opts, :schema_path)
 
     sandbox =
       case mode do
@@ -138,11 +149,20 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
         _ -> "workspace-write"
       end
 
-    base = ["exec", "--json", "-s", sandbox, "-C", session.workspace]
+    base = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", sandbox, "-C", session.workspace]
     base = if model, do: base ++ ["-m", to_string(model)], else: base
     base = if effort, do: base ++ ["-c", "model_reasoning_effort=#{effort}"], else: base
+    base = if is_binary(schema_path), do: base ++ ["--output-schema", schema_path], else: base
     base ++ [prompt]
   end
+
+  defp maybe_write_schema_file(schema) when is_map(schema) do
+    path = Path.join(System.tmp_dir!(), "crescendo_codex_schema_#{System.unique_integer([:positive])}.json")
+    File.write!(path, Jason.encode!(schema))
+    path
+  end
+
+  defp maybe_write_schema_file(_), do: nil
 
   defp initial_acc do
     %{

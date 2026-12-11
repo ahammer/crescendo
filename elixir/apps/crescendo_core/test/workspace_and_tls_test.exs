@@ -34,6 +34,9 @@ defmodule CrescendoCore.WorkspaceAndTLSTest do
     assert {:error, :timeout} = ProcessControl.run_shell("sleep 5", timeout_ms: 150)
     assert {:ok, {"hello\n", 0}} = ProcessControl.run_shell("echo hello", timeout_ms: 5_000)
 
+    # stdin: :null sends immediate EOF so commands reading stdin (like `codex exec`) never hang
+    assert {:ok, {"", 0}} = ProcessControl.run("cat", [], stdin: :null, timeout_ms: 2_000)
+
     old_root = System.get_env("RELEASE_ROOT")
     old_path = System.get_env("PATH")
 

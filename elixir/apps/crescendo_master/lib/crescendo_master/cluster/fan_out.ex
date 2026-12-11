@@ -16,6 +16,7 @@ defmodule CrescendoMaster.Cluster.FanOut do
   @type target :: %{
           required(:platform) => String.t(),
           required(:command) => String.t(),
+          optional(:display_command) => String.t(),
           optional(:requires) => [String.t()],
           optional(:timeout_ms) => pos_integer()
         }
@@ -98,24 +99,31 @@ defmodule CrescendoMaster.Cluster.FanOut do
             other -> String.upcase(to_string(other))
           end
 
-        "| `#{r.platform}` | `#{r.node_id || "-"}` | #{badge} | #{r.duration_ms}ms | #{String.slice(to_string(r.summary || ""), 0, 140)} |"
+        cmd_col =
+          case Map.get(r, :command) do
+            c when is_binary(c) and c != "" -> "`#{String.slice(c, 0, 120)}`"
+            _ -> "-"
+          end
+
+        "| `#{r.platform}` | `#{r.node_id || "-"}` | #{badge} | #{r.duration_ms}ms | #{cmd_col} | #{String.slice(to_string(r.summary || ""), 0, 140)} |"
       end)
 
     """
     ### Cross-Platform Verification Matrix (`#{String.slice(sha, 0, 10)}`)
 
-    | OS | Node | Status | Duration | Summary |
-    | --- | --- | --- | --- | --- |
+    | OS | Node | Status | Duration | Command | Summary |
+    | --- | --- | --- | --- | --- | --- |
     #{rows}
     """
     |> String.trim()
   end
 
   defp run_platform_target(item, pr_head_sha, target, nodes, lease_mgr, default_timeout) do
-    platform = to_string(target[:platform] || target["platform"])
-    cmd = to_string(target[:command] || target["command"])
-    requires = List.wrap(target[:requires] || target["requires"] || [])
-    timeout_ms = target[:timeout_ms] || target["timeout_ms"] || default_timeout
+    platform = to_string(field(target, :platform, "linux"))
+    cmd = to_string(field(target, :command, "true"))
+    display_cmd = to_string(field(target, :display_command, cmd))
+    requires = List.wrap(field(target, :requires, []))
+    timeout_ms = field(target, :timeout_ms, default_timeout)
 
     case Scheduler.select_from_nodes(nodes, platform: platform, capabilities: requires) do
       {:wait, reason} ->
@@ -124,36 +132,45 @@ defmodule CrescendoMaster.Cluster.FanOut do
           node_id: nil,
           status: "skipped_offline",
           duration_ms: 0,
+          command: display_cmd,
           summary: reason
         }
 
       {:ok, node} ->
-        t0 = System.monotonic_time(:millisecond)
-
-        task = %{
-          "kind" => "command",
-          "work_item" => "#{item.key}-verify-#{platform}",
-          "workspace_key" => "#{item.key}_verify_#{platform}",
-          "command" => cmd,
-          "env" => %{"CRESCENDO_PR_HEAD_SHA" => pr_head_sha, "CRESCENDO_PLATFORM" => platform},
-          "timeout_ms" => timeout_ms
-        }
-
-        case LeaseManager.dispatch(node.node_id, task, self(), server: lease_mgr) do
-          {:ok, lease_id} ->
-            await_verification_result(lease_id, platform, node.node_id, t0, timeout_ms)
-
-          {:error, reason} ->
-            %{
-              platform: platform,
-              node_id: node.node_id,
-              status: "skipped_offline",
-              duration_ms: 0,
-              summary: "dispatch skipped: #{inspect(reason)}"
-            }
-        end
+        dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, node, lease_mgr, timeout_ms)
     end
   end
+
+  defp dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, node, lease_mgr, timeout_ms) do
+    t0 = System.monotonic_time(:millisecond)
+
+    task = %{
+      "kind" => "command",
+      "work_item" => "#{item.key}-verify-#{platform}",
+      "workspace_key" => "#{item.key}_verify_#{platform}",
+      "command" => cmd,
+      "env" => %{"CRESCENDO_PR_HEAD_SHA" => pr_head_sha, "CRESCENDO_PLATFORM" => platform},
+      "timeout_ms" => timeout_ms
+    }
+
+    case LeaseManager.dispatch(node.node_id, task, self(), server: lease_mgr) do
+      {:ok, lease_id} ->
+        await_verification_result(lease_id, platform, node.node_id, t0, timeout_ms)
+        |> Map.put(:command, display_cmd)
+
+      {:error, reason} ->
+        %{
+          platform: platform,
+          node_id: node.node_id,
+          status: "skipped_offline",
+          duration_ms: 0,
+          command: display_cmd,
+          summary: "dispatch skipped: #{inspect(reason)}"
+        }
+    end
+  end
+
+  defp field(map, key, default), do: Map.get(map, key) || Map.get(map, Atom.to_string(key)) || default
 
   defp await_verification_result(lease_id, platform, node_id, t0, timeout_ms) do
     receive do

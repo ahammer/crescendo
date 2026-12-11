@@ -114,6 +114,12 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     # Failed OS blocks merge even when reviews approve
     failed_matrix = %{matrix_with_offline | results: [%VerificationResult{platform: "windows", status: "failed", summary: "MSVC error"}]}
     assert {:request_changes, [_]} = ReviewPolicy.evaluate_merge_gate(project, normal_item, [claude_approve], failed_matrix)
+
+    # Newer approval from the same provider/family supersedes an older stale request_changes on the same SHA
+    stale_req = %Review{pr_head_sha: "sha1", provider: "claude", model: "claude-sonnet-5-5", family: "claude", verdict: "request_changes"}
+
+    assert {:allow_merge, %{approvals: 1}} =
+             ReviewPolicy.evaluate_merge_gate(project, normal_item, [stale_req, claude_approve], matrix_with_offline)
   end
 
   test "Council runs panelists in parallel, tolerates secondary provider outage, and synthesizes via Chair" do

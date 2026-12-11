@@ -155,7 +155,9 @@ defmodule CrescendoMaster.SchedulerFanOutOrchestratorTest do
              Orchestrator.verify_and_review(item, registry: reg, lease_manager: lm, review_runner: review_runner)
 
     assert Enum.sort(skipped) == ["macos", "windows"]
-    assert String.contains?(FanOut.format_markdown(matrix), "SKIPPED (offline)")
+    md = FanOut.format_markdown(matrix)
+    assert String.contains?(md, "SKIPPED (offline)")
+    assert String.contains?(md, "echo linux_tests_green")
     assert Board.get_work_item(item.key).state == "done"
   end
 
