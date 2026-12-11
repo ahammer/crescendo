@@ -8,7 +8,7 @@ defmodule CrescendoMaster.MCPServer do
   """
 
   alias CrescendoCore.MCP.JsonRpc
-  alias CrescendoMaster.{Board, Council, Governor, QuotaProbe}
+  alias CrescendoMaster.{AutopilotRunner, Board, Council, Governor, QuotaProbe}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
   alias CrescendoMasterWeb.Transcript
@@ -215,6 +215,13 @@ defmodule CrescendoMaster.MCPServer do
           "reason" => %{"type" => "string"}
         },
         ["draining"]
+      ),
+      tool(
+        "crescendo_autopilot_run",
+        "Trigger an immediate v2 Autopilot research & scorecard scan for an enabled project.",
+        false,
+        %{"project_id" => %{"type" => "string"}},
+        ["project_id"]
       )
     ]
   end
@@ -290,6 +297,13 @@ defmodule CrescendoMaster.MCPServer do
   end
 
   defp call_tool(_name, _args, %{operator: false}), do: {:error, "operator session required for mutations"}
+
+  defp call_tool("crescendo_autopilot_run", %{"project_id" => project_id}, state) do
+    case Board.get_project(project_id) do
+      nil -> {:error, "project #{project_id} not found"}
+      project -> AutopilotRunner.run_for_project(project, state_root: state_root(state))
+    end
+  end
 
   defp call_tool("crescendo_work_create", args, _state) do
     with {:ok, item} <- Board.create_work_item(Map.put_new(args, "source", "operator")) do

@@ -17,6 +17,7 @@ defmodule CrescendoMaster.Cluster.FanOut do
           required(:platform) => String.t(),
           required(:command) => String.t(),
           optional(:display_command) => String.t(),
+          optional(:env) => map(),
           optional(:requires) => [String.t()],
           optional(:timeout_ms) => pos_integer()
         }
@@ -122,6 +123,7 @@ defmodule CrescendoMaster.Cluster.FanOut do
     platform = to_string(field(target, :platform, "linux"))
     cmd = to_string(field(target, :command, "true"))
     display_cmd = to_string(field(target, :display_command, cmd))
+    target_env = field(target, :env, %{})
     requires = List.wrap(field(target, :requires, []))
     timeout_ms = field(target, :timeout_ms, default_timeout)
 
@@ -137,11 +139,11 @@ defmodule CrescendoMaster.Cluster.FanOut do
         }
 
       {:ok, node} ->
-        dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, node, lease_mgr, timeout_ms)
+        dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, target_env, node, lease_mgr, timeout_ms)
     end
   end
 
-  defp dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, node, lease_mgr, timeout_ms) do
+  defp dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, target_env, node, lease_mgr, timeout_ms) do
     t0 = System.monotonic_time(:millisecond)
 
     task = %{
@@ -149,7 +151,7 @@ defmodule CrescendoMaster.Cluster.FanOut do
       "work_item" => "#{item.key}-verify-#{platform}",
       "workspace_key" => "#{item.key}_verify_#{platform}",
       "command" => cmd,
-      "env" => %{"CRESCENDO_PR_HEAD_SHA" => pr_head_sha, "CRESCENDO_PLATFORM" => platform},
+      "env" => Map.merge(target_env, %{"CRESCENDO_PR_HEAD_SHA" => pr_head_sha, "CRESCENDO_PLATFORM" => platform}),
       "timeout_ms" => timeout_ms
     }
 

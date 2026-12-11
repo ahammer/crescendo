@@ -17,7 +17,7 @@ defmodule CrescendoMaster.Orchestrator do
   require Logger
 
   alias CrescendoCore.Runtime.ProcessControl
-  alias CrescendoMaster.{Board, GitHubPR, Governor, QuotaProbe, Reviewer, ReviewPolicy, Triage}
+  alias CrescendoMaster.{AutopilotRunner, Board, GitHubPR, Governor, QuotaProbe, Reviewer, ReviewPolicy, Triage}
   alias CrescendoMaster.Cluster.{FanOut, LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.WorkItem
@@ -55,9 +55,11 @@ defmodule CrescendoMaster.Orchestrator do
       auto_poll: Keyword.get(opts, :auto_poll, true),
       auto_triage: Keyword.get(opts, :auto_triage, true),
       auto_verify: Keyword.get(opts, :auto_verify, true),
+      auto_autopilot: Keyword.get(opts, :auto_autopilot, true),
       active_leases: %{},
       triaging_keys: MapSet.new(),
       verifying_keys: MapSet.new(),
+      autopilot_projects: MapSet.new(),
       held_verifications: %{},
       waiting_reasons: %{},
       live_transcripts: %{}
@@ -97,6 +99,11 @@ defmodule CrescendoMaster.Orchestrator do
   def handle_info({:triage_done, key}, state) do
     broadcast({:board_updated, key})
     {:noreply, %{state | triaging_keys: MapSet.delete(state.triaging_keys, key)}}
+  end
+
+  def handle_info({:autopilot_done, project_id}, state) do
+    broadcast({:board_updated, project_id})
+    {:noreply, %{state | autopilot_projects: MapSet.delete(state.autopilot_projects, project_id)}}
   end
 
   def handle_info({:verify_done, key, sha, outcome}, state) do
@@ -166,9 +173,48 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp tick_project(state, project) do
     state
+    |> maybe_autopilot_project(project)
     |> maybe_triage_project(project)
     |> maybe_dispatch_project(project)
     |> maybe_verify_project(project)
+  end
+
+  defp maybe_autopilot_project(%{auto_autopilot: false} = state, _project), do: state
+
+  defp maybe_autopilot_project(state, project) do
+    project_active_leases =
+      Enum.count(state.active_leases, fn {_lid, meta} -> meta.project_id == project.id end)
+
+    if not MapSet.member?(state.autopilot_projects, project.id) and
+         AutopilotRunner.due?(project, state.state_root, project_active_leases: project_active_leases) do
+      parent = self()
+      state_root = state.state_root
+
+      {:ok, _} =
+        Task.Supervisor.start_child(state.bg_sup, fn ->
+          try do
+            Logger.info("Running Autopilot research scan for project #{project.id}")
+
+            case AutopilotRunner.run_for_project(project, state_root: state_root) do
+              {:ok, summary} ->
+                Logger.info(
+                  "Autopilot #{project.id}: proposed=#{summary.proposed}, created=#{length(summary.created)}, promoted=#{summary.promoted}"
+                )
+
+              {:error, reason} ->
+                Logger.warning("Autopilot scan failed for #{project.id}: #{inspect(reason)}")
+            end
+          rescue
+            e -> Logger.error("Autopilot scan crashed for #{project.id}: #{Exception.message(e)}")
+          after
+            send(parent, {:autopilot_done, project.id})
+          end
+        end)
+
+      %{state | autopilot_projects: MapSet.put(state.autopilot_projects, project.id)}
+    else
+      state
+    end
   end
 
   defp maybe_triage_project(%{auto_triage: false} = state, _project), do: state
@@ -403,37 +449,132 @@ defmodule CrescendoMaster.Orchestrator do
   defp apply_successful_delivery(item, project, meta, payload) do
     workspace = payload["workspace"]
     structured = payload["structured_output"] || %{}
-    pr_url = structured["pr_url"] || extract_pr_url(payload["text"] || "")
-    pr_number = structured["pr_number"] || extract_pr_number(pr_url)
-    head_sha = structured["pr_head_sha"] || read_workspace_head_sha(workspace)
     local_mode? = get_in(project.config_json || %{}, ["delivery_mode"]) == "local_branch"
     next_meta = Map.put(item.metadata || %{}, "workspace", workspace)
 
+    if local_mode? do
+      head_sha = structured["pr_head_sha"] || read_workspace_head_sha(workspace)
+      land_local_delivery(item, meta, head_sha, next_meta)
+    else
+      land_github_pr_delivery(item, project, meta, payload, workspace, structured, next_meta)
+    end
+  end
+
+  defp land_local_delivery(item, meta, head_sha, next_meta) when is_binary(head_sha) do
+    {:ok, updated} = Board.update_work_item(item, %{state: "verifying", pr_head_sha: head_sha, metadata: next_meta})
+
+    _ =
+      Board.append_workpad(
+        updated,
+        "Branch #{updated.branch_name} committed (#{String.slice(head_sha, 0, 10)}) by #{meta.route.provider}/#{meta.route.model}; entering verification."
+      )
+  end
+
+  defp land_local_delivery(item, meta, _head_sha, _next_meta) do
+    {:ok, updated} = Board.update_work_item(item, %{state: "done"})
+    _ = Board.append_workpad(updated, "Completed on #{meta.node_id} by #{meta.route.provider}/#{meta.route.model}.")
+  end
+
+  defp land_github_pr_delivery(item, project, meta, payload, workspace, structured, next_meta) do
+    {pr_url, pr_number, head_sha} = resolve_or_create_github_pr(item, project, payload, workspace, structured)
+
+    if is_binary(pr_url) do
+      {:ok, updated} =
+        Board.update_work_item(item, %{
+          state: "verifying",
+          pr_url: pr_url,
+          pr_number: pr_number,
+          pr_head_sha: head_sha,
+          metadata: next_meta
+        })
+
+      _ = Board.append_workpad(updated, "PR opened (#{pr_url}) by #{meta.route.provider}/#{meta.route.model} on #{meta.node_id}.")
+    else
+      apply_failed_delivery(item, "no_pr_produced", %{
+        "error" => "delivery turn exited ok without commits or an open PR on #{item.branch_name}"
+      })
+    end
+  end
+
+  defp resolve_or_create_github_pr(item, project, payload, workspace, structured) do
+    pr_url = structured["pr_url"] || extract_pr_url(payload["text"] || "")
+    pr_number = structured["pr_number"] || extract_pr_number(pr_url)
+    head_sha = structured["pr_head_sha"] || read_workspace_head_sha(workspace)
+
     cond do
-      pr_url != nil ->
-        {:ok, updated} =
-          Board.update_work_item(item, %{
-            state: "verifying",
-            pr_url: pr_url,
-            pr_number: pr_number,
-            pr_head_sha: head_sha,
-            metadata: next_meta
-          })
+      is_binary(pr_url) ->
+        {pr_url, pr_number, head_sha}
 
-        _ = Board.append_workpad(updated, "PR opened (#{pr_url}) by #{meta.route.provider}/#{meta.route.model} on #{meta.node_id}.")
-
-      local_mode? and is_binary(head_sha) ->
-        {:ok, updated} = Board.update_work_item(item, %{state: "verifying", pr_head_sha: head_sha, metadata: next_meta})
-
-        _ =
-          Board.append_workpad(
-            updated,
-            "Branch #{updated.branch_name} committed (#{String.slice(head_sha, 0, 10)}) by #{meta.route.provider}/#{meta.route.model}; entering verification."
-          )
+      is_binary(item.branch_name) ->
+        lookup_or_push_pr(item, project, workspace, head_sha)
 
       true ->
-        {:ok, updated} = Board.update_work_item(item, %{state: "done"})
-        _ = Board.append_workpad(updated, "Completed on #{meta.node_id} by #{meta.route.provider}/#{meta.route.model}.")
+        {nil, nil, head_sha}
+    end
+  end
+
+  defp lookup_or_push_pr(item, project, workspace, head_sha) do
+    case GitHubPR.view_pr(project.repo_slug, item.branch_name) do
+      {:ok, %{"url" => url} = pr} when is_binary(url) ->
+        {url, pr["number"] || extract_pr_number(url), pr["headRefOid"] || head_sha}
+
+      _ ->
+        maybe_push_and_create_pr(item, project, workspace, head_sha)
+    end
+  end
+
+  defp maybe_push_and_create_pr(item, project, workspace, head_sha) do
+    base = project.default_branch || "main"
+
+    if is_binary(workspace) and File.dir?(workspace) and commits_ahead?(workspace, "origin/#{base}") do
+      case ProcessControl.run("git", ["push", "-u", "origin", "HEAD:refs/heads/#{item.branch_name}"],
+             cd: workspace,
+             timeout_ms: 60_000,
+             stdin: :null
+           ) do
+        {:ok, {_, 0}} ->
+          body = """
+          Automated delivery for Crescendo v2 work item **#{item.key}**.
+
+          ## Summary
+          #{item.description}
+
+          ## Acceptance Criteria
+          #{item.acceptance_criteria}
+          """
+
+          case GitHubPR.create_pr(project.repo_slug, item.branch_name, "#{item.key}: #{item.title}", base: base, body: body) do
+            {:ok, %{"url" => url} = pr} when is_binary(url) ->
+              {url, pr["number"] || extract_pr_number(url), pr["headRefOid"] || head_sha}
+
+            {:error, reason} ->
+              Logger.warning("Auto-creating GitHub PR for #{item.key} failed: #{inspect(reason)}")
+              {nil, nil, head_sha}
+          end
+
+        {:ok, {out, code}} ->
+          Logger.warning("Auto-pushing branch #{item.branch_name} failed (exit #{code}): #{String.slice(out, 0, 300)}")
+          {nil, nil, head_sha}
+
+        {:error, reason} ->
+          Logger.warning("Auto-pushing branch #{item.branch_name} errored: #{inspect(reason)}")
+          {nil, nil, head_sha}
+      end
+    else
+      {nil, nil, head_sha}
+    end
+  end
+
+  defp commits_ahead?(workspace, base_ref) do
+    case ProcessControl.run("git", ["rev-list", "--count", "#{base_ref}..HEAD"], cd: workspace, timeout_ms: 10_000, stdin: :null) do
+      {:ok, {out, 0}} ->
+        case Integer.parse(String.trim(out)) do
+          {n, _} when n > 0 -> true
+          _ -> false
+        end
+
+      _ ->
+        false
     end
   end
 
@@ -483,7 +624,8 @@ defmodule CrescendoMaster.Orchestrator do
 
       targets ->
         workspace = get_in(item.metadata || %{}, ["workspace"])
-        FanOut.run_matrix(item, sha, normalize_matrix_targets(targets, workspace), opts)
+        proj_env = get_in(project.config_json || %{}, ["env"]) || %{}
+        FanOut.run_matrix(item, sha, normalize_matrix_targets(targets, workspace, proj_env), opts)
     end
   end
 
@@ -597,18 +739,28 @@ defmodule CrescendoMaster.Orchestrator do
   defp apply_merge_gate(project, item, reviews, matrix_res, opts) do
     case ReviewPolicy.evaluate_merge_gate(project, item, reviews, matrix_res.matrix) do
       {:allow_merge, info} ->
-        maybe_land_delivery(project, item, opts)
-        {:ok, updated} = Board.update_work_item(item, %{state: "done"})
+        maybe_post_pr_summary(project, item, reviews, matrix_res, "APPROVED", opts)
 
-        _ =
-          Board.append_workpad(
-            updated,
-            "Verified & approved (#{info.approvals} review(s), skipped_os=#{inspect(info.skipped_platforms)}); marked done."
-          )
+        case maybe_land_delivery(project, item, opts) do
+          :ok ->
+            {:ok, updated} = Board.update_work_item(item, %{state: "done"})
 
-        {:ok, %{decision: :merged, info: info, matrix: matrix_res, reviews: reviews}}
+            _ =
+              Board.append_workpad(
+                updated,
+                "Verified & approved (#{info.approvals} review(s), skipped_os=#{inspect(info.skipped_platforms)}); marked done."
+              )
+
+            {:ok, %{decision: :merged, info: info, matrix: matrix_res, reviews: reviews}}
+
+          {:error, reason} ->
+            msg = "PR merge failed (#{inspect(reason)}); holding for retry."
+            _ = Board.append_workpad(item, msg)
+            {:ok, %{decision: :held, reason: msg, matrix: matrix_res, reviews: reviews}}
+        end
 
       {:request_changes, blockers} ->
+        maybe_post_pr_summary(project, item, reviews, matrix_res, "CHANGES REQUESTED", opts)
         {:ok, updated} = Board.update_work_item(item, %{state: "ready"})
         _ = Board.append_workpad(updated, "Review/Matrix requested changes: #{Enum.join(blockers, "; ")}")
         {:ok, %{decision: :changes_requested, blockers: blockers, matrix: matrix_res, reviews: reviews}}
@@ -619,11 +771,35 @@ defmodule CrescendoMaster.Orchestrator do
     end
   end
 
+  defp maybe_post_pr_summary(project, item, reviews, matrix_res, verdict_label, opts) do
+    if Keyword.get(opts, :perform_merge, false) and item.pr_number != nil do
+      matrix_md = if matrix_res.results != [], do: FanOut.format_markdown(matrix_res), else: ""
+
+      review_md =
+        Enum.map_join(reviews, "\n", fn r ->
+          "- **#{r.provider}/#{r.model}** (`#{r.family}`): **#{r.verdict}** — #{String.slice(r.summary || "", 0, 400)}"
+        end)
+
+      body = """
+      ## Crescendo v2 Verification & Cross-Provider Review: #{verdict_label}
+
+      #{matrix_md}
+
+      ### Cross-Provider Reviews
+      #{if review_md == "", do: "(none)", else: review_md}
+      """
+
+      _ = GitHubPR.post_comment(project.repo_slug, item.pr_number, String.trim(body))
+    end
+
+    :ok
+  end
+
   defp maybe_land_delivery(project, item, opts) do
     if Keyword.get(opts, :perform_merge, false) do
       cond do
         item.pr_number != nil ->
-          _ = GitHubPR.merge_pr(project.repo_slug, item.pr_number)
+          GitHubPR.merge_pr(project.repo_slug, item.pr_number)
 
         get_in(project.config_json || %{}, ["delivery_mode"]) == "local_branch" ->
           merge_local_branch(project, item)
@@ -631,6 +807,8 @@ defmodule CrescendoMaster.Orchestrator do
         true ->
           :ok
       end
+    else
+      :ok
     end
   end
 
@@ -675,7 +853,8 @@ defmodule CrescendoMaster.Orchestrator do
     cfg = project.config_json || %{}
     local_mode? = cfg["delivery_mode"] == "local_branch"
     local_repo = cfg["local_repo_path"]
-    hooks = build_effective_hooks(cfg["hooks"] || %{}, local_mode?, local_repo, project.default_branch, branch)
+    proj_env = cfg["env"] || %{}
+    hooks = build_effective_hooks(cfg["hooks"] || %{}, local_mode?, project.repo_slug, local_repo, project.default_branch, branch)
 
     delivery_instructions =
       if local_mode? do
@@ -686,7 +865,12 @@ defmodule CrescendoMaster.Orchestrator do
         """
       else
         """
-        Implement the change cleanly on branch `#{branch}`, run tests, push your branch, and open a GitHub PR referencing #{item.key}.
+        You are authorized by **Crescendo v2** (native Master work item `#{item.key}`, GitHub PR mode).
+        NOTE: Crescendo v2 retired GitHub Issues and `symphony:ready` labels; this task is ALREADY authorized and tracked as `#{item.key}`. Do NOT create or edit GitHub Issues or labels.
+        You are working in an isolated git clone of `#{project.repo_slug}` on branch `#{branch}` (branched from `origin/#{project.default_branch}`).
+        Read `AGENTS.md` and any `.crescendo/autopilot/guidelines.md` for architecture and coding standards.
+        Implement the requested change cleanly, run focused tests and checks for the touched crates/modules, commit with a clear commit message, push `git push -u origin #{branch}`, and open a GitHub PR targeting `#{project.default_branch}` (`gh pr create --repo #{project.repo_slug} --base #{project.default_branch} --head #{branch} --title "#{item.key}: #{item.title}" --body "..."`).
+        Include the full PR URL in your final summary.
         """
       end
 
@@ -714,6 +898,7 @@ defmodule CrescendoMaster.Orchestrator do
       "work_item" => item.key,
       "workspace_key" => "#{project.id}_#{item.key}",
       "hooks" => hooks,
+      "env" => proj_env,
       "provider" => Atom.to_string(route.provider),
       "model" => route.model,
       "effort" => route.effort,
@@ -743,7 +928,7 @@ defmodule CrescendoMaster.Orchestrator do
     "# Branch: #{branch || "unknown"} (base: #{base})\n# Commits on feature branch:\n#{log}\n"
   end
 
-  defp build_effective_hooks(hooks, true, local_repo, base_branch, branch) when is_binary(local_repo) do
+  defp build_effective_hooks(hooks, true, _repo_slug, local_repo, base_branch, branch) when is_binary(local_repo) do
     default_after_create =
       "git clone --branch #{base_branch} --single-branch #{local_repo} . && git checkout -b #{branch} && " <>
         "if [ -d '#{local_repo}/elixir/deps' ] && [ ! -d elixir/deps ]; then cp -a '#{local_repo}/elixir/deps' elixir/deps; fi"
@@ -751,7 +936,22 @@ defmodule CrescendoMaster.Orchestrator do
     Map.put_new(hooks, "after_create", default_after_create)
   end
 
-  defp build_effective_hooks(hooks, _, _, _, _), do: hooks
+  defp build_effective_hooks(hooks, false, repo_slug, local_repo, base_branch, branch) when is_binary(repo_slug) do
+    ref_flag =
+      if is_binary(local_repo) and File.dir?(local_repo),
+        do: "--reference-if-able '#{local_repo}' ",
+        else: ""
+
+    clone_url = "https://github.com/#{repo_slug}.git"
+
+    default_after_create =
+      "GIT_TERMINAL_PROMPT=0 git clone #{ref_flag}--branch #{base_branch} --single-branch #{clone_url} . && " <>
+        "git checkout -B #{branch} origin/#{base_branch}"
+
+    Map.put_new(hooks, "after_create", default_after_create)
+  end
+
+  defp build_effective_hooks(hooks, _, _, _, _, _), do: hooks
 
   defp branch_name_for(%WorkItem{key: key}) do
     "crescendo/" <> String.downcase(String.replace(key, ~r/[^a-zA-Z0-9-]/, "-"))
@@ -766,7 +966,7 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp read_workspace_head_sha(_), do: nil
 
-  defp normalize_matrix_targets(targets, workspace) do
+  defp normalize_matrix_targets(targets, workspace, proj_env) do
     Enum.map(targets, fn t ->
       raw_cmd = to_string(t["command"] || t[:command] || "true")
       cmd = if is_binary(workspace), do: "cd #{workspace} && #{raw_cmd}", else: raw_cmd
@@ -775,6 +975,7 @@ defmodule CrescendoMaster.Orchestrator do
         platform: to_string(t["platform"] || t[:platform] || "linux"),
         command: cmd,
         display_command: raw_cmd,
+        env: proj_env,
         requires: List.wrap(t["requires"] || t[:requires] || [])
       }
     end)

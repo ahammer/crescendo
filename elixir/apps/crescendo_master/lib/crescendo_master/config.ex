@@ -93,12 +93,18 @@ defmodule CrescendoMaster.Config do
       auto_promote_min_score: (cfg["auto_promote_min_score"] || 4.0) / 1,
       redact: cfg["redact"] == true,
       enabled: Map.get(cfg, "enabled", true),
-      config_json: %{
-        "hooks" => cfg["hooks"] || %{},
-        "verification" => cfg["verification"] || %{},
-        "delivery_mode" => to_string(cfg["delivery_mode"] || "github_pr"),
-        "local_repo_path" => cfg["local_repo_path"]
-      }
+      config_json: build_project_config_json(cfg)
+    }
+  end
+
+  defp build_project_config_json(cfg) do
+    %{
+      "hooks" => cfg["hooks"] || %{},
+      "verification" => cfg["verification"] || %{},
+      "autopilot" => cfg["autopilot"] || %{},
+      "env" => cfg["env"] || %{},
+      "delivery_mode" => to_string(cfg["delivery_mode"] || "github_pr"),
+      "local_repo_path" => cfg["local_repo_path"]
     }
   end
 

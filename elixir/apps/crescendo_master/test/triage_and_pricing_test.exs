@@ -2,7 +2,7 @@ defmodule CrescendoMaster.TriageAndPricingTest do
   use CrescendoMaster.DataCase, async: false
 
   alias CrescendoCore.Pricing
-  alias CrescendoMaster.{Board, Triage}
+  alias CrescendoMaster.{AutopilotRunner, Board, Triage}
 
   test "Pricing estimates API-equivalent micro-USD across Gemini, Claude, and Codex" do
     cost_h =
@@ -84,5 +84,92 @@ defmodule CrescendoMaster.TriageAndPricingTest do
     assert c_updated.complexity == "complex"
     assert c_updated.risk == "high"
     assert "gpu" in c_updated.required_capabilities
+  end
+
+  test "AutopilotRunner enforces interval/cap, deduplicates titles, sanitizes capabilities, and auto-promotes high scores" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_ap_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, project} =
+      Board.upsert_project(%{
+        id: "metalrain",
+        name: "MetalRain",
+        repo_slug: "ahammer/metalrain",
+        auto_promote_min_score: 4.0,
+        config_json: %{
+          "delivery_mode" => "github_pr",
+          "autopilot" => %{
+            "enabled" => true,
+            "every" => "30m",
+            "when" => "idle",
+            "max_active_items" => 2,
+            "max_proposals_per_run" => 3
+          }
+        }
+      })
+
+    assert AutopilotRunner.due?(project, tmp, project_active_leases: 0)
+    refute AutopilotRunner.due?(project, tmp, project_active_leases: 1)
+
+    runner = fn _proj, _ws, _prompt ->
+      {:ok,
+       %{
+         "summary" => "Found 2 concrete MetalRain improvements.",
+         "proposals" => [
+           %{
+             "title" => "Fix shader compile warning in worldgen",
+             "description" => "Clean up unused WGSL binding warning.",
+             "acceptance_criteria" => "cargo xtask ci worker passes cleanly",
+             "complexity" => "routine",
+             "risk" => "low",
+             "platform" => "linux",
+             "required_capabilities" => ["rust", "wgsl", "gpu"],
+             "composite_score" => 4.4,
+             "rationale" => "High value low risk cleanup"
+           },
+           %{
+             "title" => "Fix shader compile warning in worldgen",
+             "description" => "Duplicate title should be skipped",
+             "acceptance_criteria" => "N/A",
+             "complexity" => "routine",
+             "risk" => "low",
+             "platform" => "linux",
+             "required_capabilities" => [],
+             "composite_score" => 4.2,
+             "rationale" => "duplicate"
+           },
+           %{
+             "title" => "Optional docs rewording",
+             "description" => "Minor phrasing tweak",
+             "acceptance_criteria" => "Docs updated",
+             "complexity" => "routine",
+             "risk" => "low",
+             "platform" => "any",
+             "required_capabilities" => [],
+             "composite_score" => 3.2,
+             "rationale" => "Below auto-promote threshold"
+           }
+         ]
+       }}
+    end
+
+    assert {:ok, res} =
+             AutopilotRunner.run_for_project(project, state_root: tmp, workspace: tmp, open_prs: [], runner: runner)
+
+    assert res.proposed == 3
+    assert res.promoted == 1
+    assert res.skipped_duplicates == 1
+    assert length(res.created) == 2
+
+    [high_item, low_item] = res.created
+    assert high_item.state == "ready"
+    assert low_item.state == "inbox"
+
+    stored_high = Board.get_work_item(high_item.key)
+    assert stored_high.required_capabilities == ["gpu"]
+
+    # Interval gate prevents immediate re-run
+    refute AutopilotRunner.due?(project, tmp, project_active_leases: 0)
   end
 end
