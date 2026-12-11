@@ -1,0 +1,112 @@
+defmodule CrescendoMaster.Routing.Catalog do
+  @moduledoc """
+  Canonical capability tiers (`tier_0`..`tier_3`) and strict 4-pool role boundaries:
+
+  - `agy:gemini` ($200 primary): all delivery, triage, helpers, research, scorecarding, matrix verify, council.
+  - `agy:3p` ($200 AGY Claude bucket): implementation spillover, reviews, council, escalation.
+  - `claude` ($20 direct) & `codex` ($20 direct): STRICTLY RESERVED for reviews, council, and stuck-retry
+    escalations — never burned on routine delivery or delivery spillover.
+  """
+
+  @type tier :: 0 | 1 | 2 | 3
+  @type role ::
+          :delivery
+          | :delivery_spillover
+          | :triage
+          | :helper
+          | :research
+          | :scorecard
+          | :matrix_verify
+          | :reviewer
+          | :council_panelist
+          | :council_chair
+          | :escalation
+
+  @type route_spec :: %{
+          provider: atom(),
+          pool_id: String.t(),
+          model: String.t(),
+          effort: String.t(),
+          family: atom()
+        }
+
+  @pool_allowed_roles %{
+    "agy:gemini" =>
+      MapSet.new([:delivery, :triage, :helper, :research, :scorecard, :matrix_verify, :council_panelist, :council_chair, :reviewer]),
+    "agy:3p" => MapSet.new([:delivery_spillover, :reviewer, :council_panelist, :escalation]),
+    "claude" => MapSet.new([:reviewer, :council_panelist, :escalation]),
+    "codex" => MapSet.new([:reviewer, :council_panelist, :escalation])
+  }
+
+  @tiers %{
+    0 => %{
+      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-hydrogen-medium", effort: "medium", family: :gemini},
+      "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-sonnet-5-5-low", effort: "low", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-sonnet-5-5", effort: "low", family: :claude},
+      "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6-luna", effort: "medium", family: :openai}
+    },
+    1 => %{
+      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-carbon-medium", effort: "medium", family: :gemini},
+      "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-sonnet-5-5-medium", effort: "medium", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-sonnet-5-5", effort: "medium", family: :claude},
+      "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.1-terra", effort: "medium", family: :openai}
+    },
+    2 => %{
+      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-neon-high", effort: "high", family: :gemini},
+      "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-medium", effort: "medium", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "medium", family: :claude},
+      "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.2-sol", effort: "high", family: :openai}
+    },
+    3 => %{
+      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-neon-xhigh", effort: "xhigh", family: :gemini},
+      "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-high", effort: "high", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "high", family: :claude},
+      "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6-astra", effort: "xhigh", family: :openai}
+    }
+  }
+
+  @doc "Returns true iff `pool_id` is authorized to execute `role` (enforces $20 plan protection)."
+  @spec role_allowed?(String.t(), role()) :: boolean()
+  def role_allowed?(pool_id, role) when is_binary(pool_id) and is_atom(role) do
+    case Map.fetch(@pool_allowed_roles, pool_id) do
+      {:ok, allowed} -> MapSet.member?(allowed, role)
+      :error -> false
+    end
+  end
+
+  @doc "Returns the concrete model route for `{tier, pool_id}`."
+  @spec route_for(tier(), String.t()) :: {:ok, route_spec()} | {:error, term()}
+  def route_for(tier, pool_id) when tier in 0..3 and is_binary(pool_id) do
+    case get_in(@tiers, [tier, pool_id]) do
+      %{} = spec -> {:ok, spec}
+      nil -> {:error, {:unknown_tier_pool, tier, pool_id}}
+    end
+  end
+
+  @doc "Default ordered pool list for a given role."
+  @spec pools_for_role(role()) :: [String.t()]
+  def pools_for_role(:delivery), do: ["agy:gemini", "agy:3p"]
+  def pools_for_role(:triage), do: ["agy:gemini", "agy:3p"]
+  def pools_for_role(:helper), do: ["agy:gemini"]
+  def pools_for_role(:research), do: ["agy:gemini", "agy:3p"]
+  def pools_for_role(:scorecard), do: ["agy:gemini", "agy:3p"]
+  def pools_for_role(:matrix_verify), do: ["agy:gemini"]
+  def pools_for_role(:council_chair), do: ["agy:gemini"]
+  def pools_for_role(:reviewer), do: ["claude", "codex", "agy:3p", "agy:gemini"]
+  def pools_for_role(:escalation), do: ["agy:3p", "claude", "codex", "agy:gemini"]
+  def pools_for_role(:council_panelist), do: ["agy:gemini", "claude", "codex", "agy:3p"]
+  def pools_for_role(_), do: ["agy:gemini"]
+
+  @doc "Infers the model family (`:gemini`, `:claude`, `:openai`) from a model slug or provider."
+  @spec family_of(String.t() | nil, atom() | String.t() | nil) :: atom()
+  def family_of(model, provider \\ nil) do
+    m = String.downcase(to_string(model || ""))
+    p = String.downcase(to_string(provider || ""))
+
+    cond do
+      String.contains?(m, "claude") or String.contains?(m, "sonnet") or String.contains?(m, "opus") or p == "claude" -> :claude
+      String.contains?(m, "gpt") or p == "codex" -> :openai
+      true -> :gemini
+    end
+  end
+end

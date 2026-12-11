@@ -1,86 +1,65 @@
-# Crescendo
+# Crescendo v2
 
-Crescendo runs coding agents across your repositories from one local service. Give it ready
-issues; it creates isolated workspaces and delivers pull requests. Projects share worker slots,
-usage budgets and Codex quota, while a read-only web dashboard shows work, history and usage.
+Crescendo v2 is a multi-provider, cross-platform distributed coding-agent coordinator built as an **Elixir/OTP Umbrella** (`crescendo_core`, `crescendo_worker`, `crescendo_master`) for running unattended workstreams across **Linux, macOS, and Windows**.
 
-![Crescendo dashboard showing the live Metalrain project and shared intelligence-gain policy](.github/media/crescendo-dashboard.png)
+## Architecture Highlights
 
-*Real instance, November 2026. The dashboard observes work; operator controls stay in local MCP.*
+- **Elixir Umbrella with Zero-NIF Cross-Platform Workers**:
+  - `apps/crescendo_core` — Pure Elixir provider runtimes (`agy`, `claude`, `codex`), cross-platform process/workspace engines, 4-pool quota normalization, Home LAN mTLS PKI, versioned wire protocol, and MCP JSON-RPC framing/proxy.
+  - `apps/crescendo_worker` — Pure Elixir (zero C/NIF dependencies) slim executor daemon for Linux, macOS, and Windows (`crescendo-worker run | mcp | ctl`).
+  - `apps/crescendo_master` — Linux coordinator owning the native **SQLite (WAL + FTS5)** work item & scorecard database, weighted `Governor`, `IntelligencePolicy v2`, `ReviewPolicy`, selective 3-model `Council`, best-effort 3-OS verification `FanOut`, private mTLS control plane (`:4281`), slim GitHub PR delivery bridge, MCP server, and lean strictly read-only LiveView observability dashboard (`:4280`).
+- **Master-Owned Work Tracker & Scorecarding (MCP/Chat-First)**:
+  - Native SQLite work items (`CR-1`, `CR-2`, ...), DAG dependencies, two-lane intake (`ready` for operator MCP items; ranked `inbox` proposals with scorecards for autonomous research), and full cycle analytics.
+  - GitHub is used strictly for Git transport and Pull Request diff review/merging — zero GitHub Issues/Labels or external issue trackers.
+  - Control everything from chat via `crescendo mcp` on Linux or mTLS-proxied `crescendo-worker mcp` on macOS and Windows.
+- **Multi-Provider Economics**:
+  - **AGY (`$200`)** is the primary workhorse: `agy:gemini` (`gemini-4-hydrogen/carbon/neon`) handles delivery, triage, helpers, research, and scorecarding, spilling over to `agy:3p` (`claude-sonnet/opus-5-5`) when `agy:gemini` dips.
+  - **Claude (`$20`) & Codex (`$20`)** are strictly reserved for **cross-provider PR reviews** (distinct model family from author, tiered single vs. dual review), **selective 3-model Council** votes, and **stuck-retry escalations** (`attempt >= 2`).
+- **Home LAN mTLS & Best-Effort 3-OS Verification**:
+  - Self-signed Cluster CA (`crescendo cluster ca init` / `cert master` / `bundle <node_id>`) cryptographically binds each worker's `node_id` to its client certificate `CN`.
+  - Best-effort parallel Linux/macOS/Windows PR verification runs on whichever OS nodes are currently online (never blocking merges when a Mac or Windows box is sleeping).
 
-- **Several projects, one service.** Weighted scheduling, project caps and shared capacity.
-- **Choose your level of autonomy.** New projects start with ready issues and operator PR review.
-  Enable autonomous research and PR review/merge when your repository is prepared for it.
-- **Match intelligence to work.** Inherit your Codex defaults, configure label routes, or opt into
-  task-based intelligence gain: Luna for routine work, a Terra baseline, Sol for complex reasoning,
-  and Astra behind timed Smartass permission.
-- **Control resource use.** Daily API-equivalent budgets, quota back-off and optional read-only helpers.
-  Repository tooling can serialize expensive builds, GPU work and acceptance checks separately.
-- **See the evidence.** Retained run history and delivery observations distinguish completed turns,
-  merged PRs, accepted deliveries and estimated usage. Research with no new publication is shown separately.
-
-> [!WARNING]
-> Crescendo is an engineering preview for trusted environments. Generated GitHub workflows run
-> unattended with broad local permissions and can write to your repository. Review the workflow
-> and prompts before starting the service.
-
-## Quick start
-
-You need Git, an authenticated Codex CLI on the service's PATH, an authenticated GitHub CLI (`gh`),
-and access to a repository where you can create issues and pull requests. Source builds use
-[mise](https://mise.jdx.dev/) to install Elixir/OTP. Start with a repository whose build and review
-instructions are documented. No particular Codex model is required by the generated workflow;
-helpers and intelligence gain have additional [model and platform requirements](docs/crescendo.md#intelligence-gain).
+## Linux Testing Quick Start
 
 ```bash
-git clone https://github.com/ahammer/crescendo.git
-cd crescendo/elixir
-mise trust
-mise install
-mise exec -- mix setup
-mise exec -- mix build
+cd elixir
+mix setup
+mix format --check-formatted
+mix lint
+mix test
+mix dialyzer
 ```
 
-Follow the [first-service walkthrough](docs/crescendo.md#first-service) to generate your project,
-create the service file, synchronize labels, and launch the dashboard at `http://127.0.0.1:4280`.
-It starts with one primary slot and no autonomous intake or helper agents. Add `crescendo:ready`
-to an issue to authorize work; review the resulting PR yourself.
+### Booting a Test Master on Linux
 
-Published platform executables are described in the [runtime guide](elixir/README.md#burrito-releases).
-A single workflow can also run on its own:
-
-```bash
-./bin/crescendo path/to/WORKFLOW.md \
-  --i-understand-that-this-will-be-running-without-the-usual-guardrails
-```
-
-## See it working
-
-[Issue history and source evidence](.github/media/crescendo-issue.png) ·
-[Usage, routing and run outcomes](.github/media/crescendo-usage.png)
-
-These captures show a real Metalrain installation. They illustrate the interface, not a benchmark
-or a promise of cost savings. API-equivalent USD estimates are separate from verified account costs.
-
-## Documentation
-
-- [Operator guide](docs/crescendo.md): first service, configuration, routing, budgets, automation and deployment.
-- [Runtime reference](elixir/README.md): tracker adapters, workflow contract, platform builds and testing.
-- [Contributing](CONTRIBUTING.md): local checks and review expectations.
-- [Specification](SPEC.md): Symphony-derived orchestration contract with Crescendo extensions.
-- [Delivery retrospectives](docs/retrospectives/): observed outcomes and rollout evidence.
-
-GitHub Issues supports the full intake/review workflow. Linear, Jira Cloud, Asana and GitLab adapters
-support issue execution; they do not imply GitHub autopilot feature parity. Advanced local helpers
-use Linux-specific facilities; see the operator guide before enabling them or adaptive routing on
-remote workers.
-
-## About Symphony
-
-Crescendo is derived from [Symphony](https://github.com/openai/symphony) by OpenAI. It extends the
-reference implementation with multi-project scheduling, usage controls, routing, automation and
-the web dashboard. The specification includes these extensions; it is not an unchanged upstream copy.
+1. Copy and edit [`ops/examples/crescendo.v2.yml`](ops/examples/crescendo.v2.yml) (choose free ports if your v1 service is running on `4280`).
+2. Provision your Home LAN mTLS CA and worker bundles:
+   ```bash
+   cd elixir
+   mix run -e 'CrescendoMaster.CLI.run(["cluster", "ca", "init", "/tmp/crescendo-v2/pki"])'
+   mix run -e 'CrescendoMaster.CLI.run(["cluster", "cert", "master", "/tmp/crescendo-v2/pki", "--sans", "DNS:localhost,IP:127.0.0.1,IP:<YOUR_LINUX_LAN_IP>"])'
+   mix run -e 'CrescendoMaster.CLI.run(["cluster", "bundle", "/tmp/crescendo-v2/pki", "mac-studio", "wss://<YOUR_LINUX_LAN_IP>:4281/cluster/ws", "--os", "macos", "--capabilities", "macos,metal,xcode"])'
+   mix run -e 'CrescendoMaster.CLI.run(["cluster", "bundle", "/tmp/crescendo-v2/pki", "win-desktop", "wss://<YOUR_LINUX_LAN_IP>:4281/cluster/ws", "--os", "windows", "--capabilities", "windows,msvc,gpu"])'
+   ```
+3. Run the automated live Linux smoke test (zero impact on any running v1 service):
+   ```bash
+   ./ops/bin/linux-smoke-test
+   ```
+4. Launch Master with your test config:
+   ```bash
+   cd elixir
+   mix run --no-halt -e 'CrescendoMaster.CLI.run(["master", "/path/to/crescendo.v2.yml"])'
+   ```
+5. Connect `agy` / `claude` / `codex` to MCP:
+   ```bash
+   crescendo mcp /path/to/crescendo.v2.yml
+   ```
+   Or from macOS/Windows using the generated bundle:
+   ```bash
+   crescendo-worker run /path/to/worker.yml
+   crescendo-worker mcp /path/to/worker.yml
+   ```
 
 ## License
 
-[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for OpenAI and Crescendo attribution.
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE).

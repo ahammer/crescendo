@@ -1,9 +1,9 @@
-.PHONY: help all setup deps build fmt fmt-check lint test coverage ci dialyzer e2e
+.PHONY: help all setup deps build fmt fmt-check lint test coverage ci dialyzer
 
 MIX ?= mix
 
 help:
-	@echo "Targets: setup, deps, fmt, fmt-check, lint, test, coverage, dialyzer, e2e, ci"
+	@echo "Targets: setup, deps, build, fmt, fmt-check, lint, test, coverage, dialyzer, ci, all"
 
 setup:
 	$(MIX) setup
@@ -23,25 +23,21 @@ fmt-check:
 lint:
 	$(MIX) lint
 
-coverage:
-	$(MIX) test --cover
-
 test:
 	$(MIX) test
 
-dialyzer:
-	$(MIX) deps.get
-	$(MIX) dialyzer --format short
+coverage:
+	$(MIX) test --cover
 
-e2e:
-	SYMPHONY_RUN_LIVE_E2E=1 $(MIX) test test/symphony_elixir/live_e2e_test.exs
+dialyzer:
+	$(MIX) dialyzer --format short
 
 ci:
 	$(MAKE) setup
 	$(MAKE) build
 	$(MAKE) fmt-check
 	$(MAKE) lint
-	$(MAKE) coverage
+	$(MAKE) test
 	$(MAKE) dialyzer
 
 all: ci

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+
+cd "$ROOT/elixir"
+
+mix run -e '
+alias CrescendoCore.Cluster.TLS
+alias CrescendoMaster.{Board, Config, Governor, MCPServer, QuotaProbe, Runtime}
+alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
+alias CrescendoWorker.Client
+
+tmp = Path.join(System.tmp_dir!(), "crescendo_v2_smoke_#{System.unique_integer([:positive])}")
+File.mkdir_p!(tmp)
+pki = Path.join(tmp, "pki")
+ws_root = Path.join(tmp, "remote_worker_ws")
+File.mkdir_p!(ws_root)
+
+dash_port = 14_280 + rem(System.unique_integer([:positive]), 1000)
+cluster_port = dash_port + 1
+
+cfg_path = Path.join(tmp, "crescendo.yml")
+File.write!(cfg_path, """
+server: {host: 127.0.0.1, port: #{dash_port}}
+paths: {state: #{Path.join(tmp, "state")}}
+cluster:
+  enabled: true
+  host: 127.0.0.1
+  port: #{cluster_port}
+  pki_dir: #{pki}
+  local_worker:
+    enabled: true
+    node_id: linux-main
+    slots: 2
+    priority: 100
+    capabilities: [linux, gpu]
+projects:
+  smoke:
+    name: Smoke Project
+    repo: local/smoke
+    weight: 1
+""")
+
+{:ok, cfg} = Config.load(cfg_path)
+{:ok, _} = Runtime.start_link(cfg)
+Process.sleep(400)
+
+# 1. Probe real local CLIs & live AGY quota (agy usage --json)
+quota = QuotaProbe.probe_now()
+IO.puts("[OK] 4-Pool Quota Probed: #{inspect(quota.pool_states)}")
+IO.puts("     Observed Pools: #{inspect(Map.keys(quota.snapshots))}")
+
+# 2. Issue mTLS worker bundle & connect a second real worker over mTLS WSS
+{:ok, bundle_dir} = TLS.create_worker_bundle(pki, "sim-mac", "wss://127.0.0.1:#{cluster_port}/cluster/ws", os: "macos", capabilities: ["macos", "xcode"])
+{:ok, worker_cfg} = CrescendoWorker.Config.load(Path.join(bundle_dir, "worker.yml"))
+worker_cfg = %{worker_cfg | workspace_root: ws_root}
+{:ok, worker_pid} = Client.start_link(config: worker_cfg, verify_hostname: false)
+Process.sleep(400)
+
+nodes = NodeRegistry.list_nodes()
+IO.puts("[OK] Live Cluster Fleet (#{length(nodes)} nodes): #{Enum.map_join(nodes, ", ", &"#{&1.node_id}(#{&1.os}/#{&1.status})")}")
+
+# 3. Execute a real remote workstream over mTLS WebSocket
+{:ok, lease_id} = LeaseManager.dispatch("sim-mac", %{"kind" => "command", "work_item" => "CR-SMOKE", "command" => "echo mTLS_smoke_ok"}, self())
+receive do
+  {:lease_update, ^lease_id, "task.turn_result", %{"status" => "ok", "text" => text}} ->
+    IO.puts("[OK] Remote mTLS Workstream Executed: #{String.trim(text)}")
+after
+  5_000 -> raise "Timed out waiting for remote mTLS workstream"
+end
+
+# 4. Call MCP over mTLS RPC from the remote worker identity
+ssl_opts = TLS.client_ssl_opts(worker_cfg.tls, verify_hostname: false)
+{:ok, create_res} = CrescendoCore.MCP.RemoteProxy.forward(
+  worker_cfg.rpc_url,
+  %{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => %{"name" => "crescendo_work_create", "arguments" => %{"project_id" => "smoke", "title" => "Linux smoke item"}}},
+  ssl_opts
+)
+IO.puts("[OK] Remote mTLS MCP Create: #{inspect(create_res["result"]["structuredContent"])}")
+
+# 5. Verify public read-only HTTP dashboard & API (:dash_port) + 405 on POST
+{:ok, %{status: 200, body: api_body}} = Req.get("http://127.0.0.1:#{dash_port}/api/v1/state")
+{:ok, %{status: 200}} = Req.get("http://127.0.0.1:#{dash_port}/")
+{:ok, %{status: 405}} = Req.post("http://127.0.0.1:#{dash_port}/api/v1/state", json: %{})
+IO.puts("[OK] Read-Only Dashboard GET=200, API GET=200 (nodes=#{length(api_body["fleet"])}), POST=405")
+
+GenServer.stop(worker_pid)
+File.rm_rf!(tmp)
+IO.puts("\n=== CRESCENDO V2 LINUX SMOKE TEST PASSED ===")
+'

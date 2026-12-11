@@ -1,0 +1,64 @@
+# Crescendo v2 Linux Master Configuration Template
+# Copy to ~/.config/crescendo-v2/crescendo.yml and customize for your LAN IP & repos.
+
+server:
+  host: 127.0.0.1   # Change to 0.0.0.0 to view read-only dashboard across your LAN
+  port: 4280        # Strictly read-only dashboard & JSON API
+
+paths:
+  state: ~/.local/state/crescendo-v2
+
+cluster:
+  enabled: true
+  host: 0.0.0.0     # Private mTLS cluster control plane (client cert CN verified)
+  port: 4281
+  pki_dir: ~/.local/state/crescendo-v2/pki
+  heartbeat_interval_ms: 15000
+  lease_grace_ms: 60000
+  local_worker:
+    enabled: true
+    node_id: linux-main
+    slots: 3
+    priority: 100
+    capabilities: [linux, gpu, vulkan, docker, mise]
+    locks:
+      gpu: 1
+
+providers:
+  agy:
+    enabled: true
+    command: agy
+    pools:
+      gemini: {soft_spillover_below_percent: 15, pause_below_percent: 3}
+      3p:     {soft_spillover_below_percent: 10, pause_below_percent: 3}
+  claude:
+    enabled: true
+    command: claude
+    daily_budget_usd: 15   # Strictly reserved for cross-provider reviews, council & escalations
+  codex:
+    enabled: true
+    command: codex
+    pools:
+      default: {pause_below_percent: 5}
+
+# Optional per-node quiet acceptance window (does not restrict macOS/Windows nodes)
+quiet_windows:
+  linux-main:
+    start: "03:00"
+    end: "04:00"
+    utc_offset_hours: -7
+    drain_minutes: 30
+
+projects:
+  symphony:
+    name: Crescendo v2
+    repo: ahammer/crescendo
+    default_branch: v2
+    weight: 1
+    autopilot_merge: false
+    auto_promote_min_score: 4.0
+    verification:
+      matrix:
+        - {platform: linux, command: "cd elixir && mix test"}
+        - {platform: macos, command: "cd elixir && mix test apps/crescendo_core apps/crescendo_worker"}
+        - {platform: windows, command: "cd elixir && mix test apps/crescendo_core apps/crescendo_worker"}

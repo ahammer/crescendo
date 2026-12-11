@@ -1,0 +1,12 @@
+[Unit]
+Description=Crescendo v2 Master Coordinator (Linux)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/crescendo-v2/bin/crescendo master %h/.config/crescendo-v2/crescendo.yml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,158 @@
+defmodule CrescendoMaster.RoutingReviewCouncilTest do
+  use CrescendoMaster.DataCase, async: false
+
+  alias CrescendoMaster.{Board, Council, ReviewPolicy, Throttle}
+  alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
+  alias CrescendoMaster.Schema.{Project, Review, VerificationMatrix, VerificationResult, WorkItem}
+
+  test "Resolver protects $20 Claude and Codex plans from delivery spillover" do
+    refute Catalog.role_allowed?("claude", :delivery)
+    refute Catalog.role_allowed?("claude", :delivery_spillover)
+    refute Catalog.role_allowed?("codex", :delivery)
+    refute Catalog.role_allowed?("codex", :delivery_spillover)
+    assert Catalog.role_allowed?("agy:3p", :delivery_spillover)
+
+    # Normal delivery uses agy:gemini
+    assert {:ok, route} = Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1")
+    assert route.pool_id == "agy:gemini"
+    assert route.provider == :agy
+
+    # When agy:gemini hits soft_limit, delivery spills to agy:3p — NEVER claude/codex direct
+    assert {:ok, spilled} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
+               pool_states: %{"agy:gemini" => :soft_limit, "agy:3p" => :ok, "claude" => :ok, "codex" => :ok}
+             )
+
+    assert spilled.pool_id == "agy:3p"
+    assert spilled.spillover_reason != nil
+
+    # When both AGY pools are paused, delivery waits rather than spending $20 claude/codex
+    assert {:wait, _} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
+               pool_states: %{"agy:gemini" => :paused, "agy:3p" => :paused, "claude" => :ok, "codex" => :ok}
+             )
+  end
+
+  test "Resolver gates tier_3 behind FrontierMode and escalates cross-provider on retry >= 2" do
+    assert {:ok, capped} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9", frontier_enabled: false)
+
+    assert capped.tier == 2
+    assert capped.cap_reason == "frontier_mode_off"
+
+    assert {:ok, uncapped} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9", frontier_enabled: true)
+
+    assert uncapped.tier == 3
+    assert uncapped.cap_reason == nil
+
+    # Stuck retry (attempt 2) switches away from previous :gemini family
+    assert {:ok, retry} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",
+               attempt: 2,
+               previous_family: :gemini
+             )
+
+    assert retry.family != :gemini
+    assert retry.role == :escalation
+  end
+
+  test "PolicyState persists gain and timed FrontierMode atomically" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_pol_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    assert {:ok, %{gain: 1.5}} = PolicyState.set_gain(tmp, 1.5)
+    assert PolicyState.gain_status(tmp).gain == 1.5
+
+    assert {:ok, %{enabled: true, expires_at: exp}} = PolicyState.set_frontier(tmp, true)
+    assert is_binary(exp)
+    assert PolicyState.frontier_status(tmp).enabled == true
+
+    assert {:ok, %{enabled: false}} = PolicyState.set_frontier(tmp, false)
+    assert PolicyState.frontier_status(tmp).enabled == false
+  end
+
+  test "ReviewPolicy enforces tiered single vs dual reviews and best-effort OS matrix" do
+    project = %Project{id: "demo", name: "Demo", repo_slug: "o/r", autopilot_merge: true}
+
+    normal_item = %WorkItem{
+      key: "CR-10",
+      complexity: "standard",
+      risk: "normal",
+      pr_head_sha: "sha1",
+      author_provider: "agy",
+      author_model: "gemini-4-carbon-medium"
+    }
+
+    assert {:ok, [rev1]} = ReviewPolicy.plan_reviewers(normal_item)
+    assert rev1.family != :gemini
+
+    matrix_with_offline = %VerificationMatrix{
+      pr_head_sha: "sha1",
+      status: "passed",
+      results: [
+        %VerificationResult{platform: "linux", status: "passed"},
+        %VerificationResult{platform: "macos", status: "skipped_offline"},
+        %VerificationResult{platform: "windows", status: "passed"}
+      ]
+    }
+
+    claude_approve = %Review{pr_head_sha: "sha1", provider: "claude", model: "claude-sonnet-5-5", family: "claude", verdict: "approve"}
+
+    assert {:allow_merge, %{skipped_platforms: ["macos"]}} =
+             ReviewPolicy.evaluate_merge_gate(project, normal_item, [claude_approve], matrix_with_offline)
+
+    # High risk requires 2 reviews
+    high_item = %{normal_item | risk: "high"}
+    assert {:hold, _} = ReviewPolicy.evaluate_merge_gate(project, high_item, [claude_approve], matrix_with_offline)
+
+    codex_approve = %Review{pr_head_sha: "sha1", provider: "codex", model: "gpt-6.2-sol", family: "openai", verdict: "approve"}
+
+    assert {:allow_merge, %{required_reviews: 2}} =
+             ReviewPolicy.evaluate_merge_gate(project, high_item, [claude_approve, codex_approve], matrix_with_offline)
+
+    # Failed OS blocks merge even when reviews approve
+    failed_matrix = %{matrix_with_offline | results: [%VerificationResult{platform: "windows", status: "failed", summary: "MSVC error"}]}
+    assert {:request_changes, [_]} = ReviewPolicy.evaluate_merge_gate(project, normal_item, [claude_approve], failed_matrix)
+  end
+
+  test "Council runs panelists in parallel, tolerates secondary provider outage, and synthesizes via Chair" do
+    {:ok, project} = Board.upsert_project(%{id: "demo", name: "Demo", repo_slug: "o/r"})
+    {:ok, item} = Board.create_work_item(%{project_id: project.id, title: "Refactor scheduler"})
+
+    runner = fn panelist, prompt, _opts ->
+      cond do
+        String.contains?(prompt, "Chair of the Crescendo") ->
+          {:ok,
+           %{status: :ok, structured_output: %{"complexity" => "complex", "risk" => "normal", "disagreement_summary" => "codex offline"}}}
+
+        panelist.provider == :codex ->
+          {:ok, %{status: :rate_limited, error: "429"}}
+
+        true ->
+          {:ok, %{status: :ok, structured_output: %{"complexity" => "complex", "risk" => "normal", "summary" => "needs careful design"}}}
+      end
+    end
+
+    assert {:ok, res} =
+             Council.convene("Triage CR-1",
+               runner: runner,
+               work_item_id: item.id,
+               project_id: project.id,
+               topic: "triage"
+             )
+
+    assert res.quorum_status == "partial"
+    assert res.decision["complexity"] == "complex"
+    assert length(res.ballots) == 3
+    assert String.contains?(Council.format_markdown_summary(res), "Crescendo Council Scorecard")
+  end
+
+  test "Throttle evaluates 4 pools independently" do
+    now = DateTime.utc_now()
+    cooldowns = %{"claude" => DateTime.add(now, 120, :second)}
+    eval = Throttle.evaluate(%{}, %{"claude" => 0}, cooldowns, now: now)
+    assert eval.pool_states["claude"] == :paused
+    assert eval.pool_states["agy:gemini"] == :ok
+  end
+end
