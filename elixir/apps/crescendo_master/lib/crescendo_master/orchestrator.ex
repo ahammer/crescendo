@@ -654,7 +654,7 @@ defmodule CrescendoMaster.Orchestrator do
         diff_text = fetch_diff_for_review(project, item)
         runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
         reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, review_opts)
-        apply_merge_gate(project, item, reviews, matrix_res, opts)
+        apply_merge_gate(project, item, reviews, matrix_res, review_opts)
 
       {:wait, reason} ->
         _ = Board.append_workpad(item, "Verification/review deferred (all reviewer pools waiting): #{reason}")
@@ -782,7 +782,7 @@ defmodule CrescendoMaster.Orchestrator do
   defp record_review_run(_, _, _, _), do: :ok
 
   defp apply_merge_gate(project, item, reviews, matrix_res, opts) do
-    case ReviewPolicy.evaluate_merge_gate(project, item, reviews, matrix_res.matrix) do
+    case ReviewPolicy.evaluate_merge_gate(project, item, reviews, matrix_res.matrix, pool_states: Keyword.get(opts, :pool_states)) do
       {:allow_merge, info} ->
         maybe_post_pr_summary(project, item, reviews, matrix_res, "APPROVED", opts)
 

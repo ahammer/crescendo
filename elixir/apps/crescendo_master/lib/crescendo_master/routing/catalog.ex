@@ -32,7 +32,18 @@ defmodule CrescendoMaster.Routing.Catalog do
 
   @pool_allowed_roles %{
     "agy:gemini" =>
-      MapSet.new([:delivery, :triage, :helper, :research, :scorecard, :matrix_verify, :council_panelist, :council_chair, :reviewer]),
+      MapSet.new([
+        :delivery,
+        :triage,
+        :helper,
+        :research,
+        :scorecard,
+        :matrix_verify,
+        :council_panelist,
+        :council_chair,
+        :reviewer,
+        :escalation
+      ]),
     "agy:3p" => MapSet.new([:delivery_spillover, :reviewer, :council_panelist, :escalation]),
     "claude" => MapSet.new([:reviewer, :council_panelist, :escalation]),
     "codex" => MapSet.new([:reviewer, :council_panelist, :escalation])

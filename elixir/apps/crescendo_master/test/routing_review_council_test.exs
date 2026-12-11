@@ -163,6 +163,18 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
 
     assert {:allow_merge, %{approvals: 1}} =
              ReviewPolicy.evaluate_merge_gate(project, normal_item, [stale_req, claude_approve], matrix_with_offline)
+
+    # When all distinct-family reviewer pools are paused, an independent same-family approval unblocks merge
+    gemini_approve = %Review{pr_head_sha: "sha1", provider: "agy", model: "gemini-4-neon-high", family: "gemini", verdict: "approve"}
+    all_others_paused = %{"agy:gemini" => :ok, "agy:3p" => :paused, "claude" => :paused, "codex" => :paused}
+
+    assert {:hold, _} = ReviewPolicy.evaluate_merge_gate(project, normal_item, [gemini_approve], matrix_with_offline)
+
+    assert {:allow_merge, %{approvals: 1, same_family_fallback: true}} =
+             ReviewPolicy.evaluate_merge_gate(project, normal_item, [gemini_approve], matrix_with_offline, pool_states: all_others_paused)
+
+    # Escalation also allows agy:gemini fallback when other pools are paused
+    assert Catalog.role_allowed?("agy:gemini", :escalation)
   end
 
   test "Council runs panelists in parallel, tolerates secondary provider outage, and synthesizes via Chair" do

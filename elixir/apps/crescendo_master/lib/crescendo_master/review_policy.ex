@@ -54,13 +54,18 @@ defmodule CrescendoMaster.ReviewPolicy do
   2. Best-effort OS verification matrix (0 failed platforms)
   3. Tiered cross-provider review approvals matching `pr_head_sha`
   """
-  @spec evaluate_merge_gate(Project.t(), WorkItem.t(), [Review.t()], VerificationMatrix.t() | nil) ::
+  @spec evaluate_merge_gate(Project.t(), WorkItem.t(), [Review.t()], VerificationMatrix.t() | nil, keyword()) ::
           {:allow_merge, map()} | {:request_changes, [String.t()]} | {:hold, String.t()}
-  def evaluate_merge_gate(%Project{} = project, %WorkItem{} = item, reviews, matrix) do
+  def evaluate_merge_gate(%Project{} = project, %WorkItem{} = item, reviews, matrix, opts \\ []) do
     sha = item.pr_head_sha
     matching_reviews = latest_reviews_for_sha(reviews, sha)
     required = required_reviewers(item)
-    author_family = Atom.to_string(Catalog.family_of(item.author_model, item.author_provider))
+    author_family_atom = Catalog.family_of(item.author_model, item.author_provider)
+    author_family = Atom.to_string(author_family_atom)
+    pool_states = Keyword.get(opts, :pool_states)
+    distinct_available? = distinct_reviewer_available?(author_family_atom, pool_states)
+    approvals = Enum.filter(matching_reviews, &(&1.verdict == "approve"))
+    has_distinct_approval? = Enum.any?(approvals, &(&1.family != author_family))
 
     blockers = review_blockers(matching_reviews) ++ matrix_failures(matrix)
 
@@ -71,20 +76,36 @@ defmodule CrescendoMaster.ReviewPolicy do
       not project.autopilot_merge ->
         {:hold, "project autopilot_merge is disabled; awaiting operator merge"}
 
-      length(matching_reviews) < required ->
-        {:hold, "awaiting #{required - length(matching_reviews)} more review(s) on #{sha}"}
+      length(approvals) < required ->
+        {:hold, "awaiting #{required - length(approvals)} more review(s) on #{sha}"}
 
-      not Enum.any?(matching_reviews, &(&1.family != author_family and &1.verdict == "approve")) ->
+      distinct_available? and not has_distinct_approval? ->
         {:hold, "awaiting at least one distinct-family approval (author family: #{author_family})"}
 
       true ->
         {:allow_merge,
          %{
            required_reviews: required,
-           approvals: length(matching_reviews),
+           approvals: length(approvals),
+           same_family_fallback: not has_distinct_approval?,
            skipped_platforms: skipped_platforms(matrix)
          }}
     end
+  end
+
+  defp distinct_reviewer_available?(_author_family, nil), do: true
+
+  defp distinct_reviewer_available?(author_family, pool_states) when is_map(pool_states) do
+    Catalog.pools_for_role(:reviewer)
+    |> Enum.any?(fn pool_id ->
+      case Catalog.route_for(2, pool_id) do
+        {:ok, spec} ->
+          spec.family != author_family and Map.get(pool_states, pool_id, :ok) in [:ok, :soft_limit]
+
+        _ ->
+          false
+      end
+    end)
   end
 
   defp latest_reviews_for_sha(reviews, sha) do
