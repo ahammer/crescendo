@@ -55,7 +55,8 @@ defmodule CrescendoMaster.Runtime do
         {QuotaProbe,
          agy_command: get_in(config.providers, ["agy", "command"]) || "agy",
          codex_command: get_in(config.providers, ["codex", "command"]) || "codex",
-         pool_rules: config.pool_rules},
+         pool_rules: config.pool_rules,
+         disabled_pools: disabled_pools(config.providers)},
         {Governor, projects: config.projects, slots: config.cluster.local_worker.slots, quiet_windows: config.quiet_windows},
         {Orchestrator, state_root: config.state_root},
         CrescendoMasterWeb.Endpoint
@@ -155,6 +156,17 @@ defmodule CrescendoMaster.Runtime do
       _ -> {127, 0, 0, 1}
     end
   end
+
+  defp disabled_pools(providers) when is_map(providers) do
+    [
+      if(get_in(providers, ["agy", "enabled"]) == false, do: ["agy:gemini", "agy:3p"], else: []),
+      if(get_in(providers, ["claude", "enabled"]) == false, do: ["claude"], else: []),
+      if(get_in(providers, ["codex", "enabled"]) == false, do: ["codex"], else: [])
+    ]
+    |> List.flatten()
+  end
+
+  defp disabled_pools(_), do: []
 
   defp wait_for_process(_name, 0), do: :ok
 

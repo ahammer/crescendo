@@ -58,6 +58,7 @@ defmodule CrescendoMaster.QuotaProbe do
       agy_command: Keyword.get(opts, :agy_command, "agy"),
       codex_command: Keyword.get(opts, :codex_command, "codex"),
       pool_rules: Keyword.get(opts, :pool_rules, %{}),
+      disabled_pools: MapSet.new(Keyword.get(opts, :disabled_pools, [])),
       snapshots: %{},
       epochs: %{},
       spend_date: Date.utc_today(),
@@ -151,6 +152,11 @@ defmodule CrescendoMaster.QuotaProbe do
     now = DateTime.utc_now()
     eval = Throttle.evaluate(state.snapshots, state.spend_micro, state.cooldowns, now: now, pool_rules: state.pool_rules)
 
+    {pool_states, reasons} =
+      Enum.reduce(state.disabled_pools, {eval.pool_states, eval.reasons}, fn pool_id, {states, rmap} ->
+        {Map.put(states, pool_id, :paused), Map.put(rmap, pool_id, "provider disabled in config")}
+      end)
+
     pacing =
       Map.new(state.snapshots, fn {pool_id, snap} ->
         {pool_id, PoolSnapshot.pacing(snap, Map.get(state.epochs, pool_id), now)}
@@ -158,8 +164,8 @@ defmodule CrescendoMaster.QuotaProbe do
 
     %{
       observed_at: now,
-      pool_states: eval.pool_states,
-      reasons: eval.reasons,
+      pool_states: pool_states,
+      reasons: reasons,
       snapshots: Map.new(state.snapshots, fn {k, v} -> {k, PoolSnapshot.to_map(v)} end),
       spend_micro: state.spend_micro,
       pacing: pacing

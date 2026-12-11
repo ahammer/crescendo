@@ -503,6 +503,7 @@ defmodule CrescendoMaster.Orchestrator do
 
     cond do
       is_binary(pr_url) ->
+        ensure_branch_pushed(item, workspace)
         {pr_url, pr_number, head_sha}
 
       is_binary(item.branch_name) ->
@@ -511,6 +512,19 @@ defmodule CrescendoMaster.Orchestrator do
       true ->
         {nil, nil, head_sha}
     end
+  end
+
+  defp ensure_branch_pushed(item, workspace) do
+    if is_binary(workspace) and File.dir?(workspace) and is_binary(item.branch_name) do
+      _ =
+        ProcessControl.run("git", ["push", "-u", "origin", "HEAD:refs/heads/#{item.branch_name}"],
+          cd: workspace,
+          timeout_ms: 60_000,
+          stdin: :null
+        )
+    end
+
+    :ok
   end
 
   defp lookup_or_push_pr(item, project, workspace, head_sha) do
@@ -772,9 +786,10 @@ defmodule CrescendoMaster.Orchestrator do
             {:ok, %{decision: :merged, info: info, matrix: matrix_res, reviews: reviews}}
 
           {:error, reason} ->
-            msg = "PR merge failed (#{inspect(reason)}); holding for retry."
+            msg = "PR merge failed (#{inspect(reason)}); re-queued to rebase onto origin/#{project.default_branch || "main"} and re-verify."
+            _ = Board.update_work_item(item, %{state: "ready"})
             _ = Board.append_workpad(item, msg)
-            {:ok, %{decision: :held, reason: msg, matrix: matrix_res, reviews: reviews}}
+            {:ok, %{decision: :changes_requested, blockers: [msg], matrix: matrix_res, reviews: reviews}}
         end
 
       {:request_changes, blockers} ->
@@ -966,7 +981,11 @@ defmodule CrescendoMaster.Orchestrator do
       "GIT_TERMINAL_PROMPT=0 git clone #{ref_flag}--branch #{base_branch} --single-branch #{clone_url} . && " <>
         "git checkout -B #{branch} origin/#{base_branch}"
 
-    Map.put_new(hooks, "after_create", default_after_create)
+    default_before_run = "GIT_TERMINAL_PROMPT=0 git fetch origin #{base_branch} --quiet || true"
+
+    hooks
+    |> Map.put_new("after_create", default_after_create)
+    |> Map.put_new("before_run", default_before_run)
   end
 
   defp build_effective_hooks(hooks, _, _, _, _, _), do: hooks

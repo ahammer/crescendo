@@ -314,7 +314,14 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
 
   defp rate_limit_error?(reason) do
     down = reason |> to_string() |> String.downcase()
-    String.contains?(down, "rate limit") or String.contains?(down, "quota") or String.contains?(down, "429")
+
+    String.contains?(down, "rate limit") or
+      String.contains?(down, "usage limit") or
+      String.contains?(down, "quota") or
+      String.contains?(down, "429") or
+      String.contains?(down, "token_expired") or
+      String.contains?(down, "token has expired") or
+      String.contains?(down, "401 unauthorized")
   end
 
   defp emit(on_event, kind, payload) do
