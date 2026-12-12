@@ -125,12 +125,36 @@ defmodule CrescendoMaster.GitHubPR do
     gh = Keyword.get(opts, :gh_command, "gh")
     method = Keyword.get(opts, :method, "--squash")
     args = ["pr", "merge", to_string(pr_number), "--repo", repo_slug, method, "--delete-branch"]
+    retries = Keyword.get(opts, :merge_retries, 3)
+    retry_delay_ms = Keyword.get(opts, :merge_retry_delay_ms, 2_000)
 
+    :global.trans({__MODULE__, :merge, repo_slug}, fn ->
+      do_merge_pr(gh, args, retries, retry_delay_ms)
+    end)
+  end
+
+  defp do_merge_pr(gh, args, retries_left, delay_ms) do
     case ProcessControl.run(gh, args, timeout_ms: 45_000, stdin: :null) do
-      {:ok, {_out, 0}} -> :ok
-      {:ok, {out, code}} -> {:error, {:gh_pr_merge_failed, code, String.slice(out, 0, 400)}}
-      {:error, reason} -> {:error, reason}
+      {:ok, {_out, 0}} ->
+        :ok
+
+      {:ok, {out, code}} ->
+        if retries_left > 0 and transient_merge_race?(out) do
+          Process.sleep(delay_ms)
+          do_merge_pr(gh, args, retries_left - 1, delay_ms)
+        else
+          {:error, {:gh_pr_merge_failed, code, String.slice(out, 0, 400)}}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
     end
+  end
+
+  defp transient_merge_race?(out) when is_binary(out) do
+    String.contains?(out, "Base branch was modified") or
+      String.contains?(out, "is not mergeable") or
+      String.contains?(out, "Head branch was modified")
   end
 
   @doc "Closes an unmerged PR (e.g. retired or cycle-timed-out item) with an explanation comment and deletes its branch."
