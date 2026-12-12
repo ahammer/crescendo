@@ -17,7 +17,7 @@ defmodule CrescendoMaster.Orchestrator do
   require Logger
 
   alias CrescendoCore.Runtime.ProcessControl
-  alias CrescendoMaster.{AutopilotRunner, Board, GitHubPR, Governor, QuotaProbe, Reviewer, ReviewPolicy, Triage}
+  alias CrescendoMaster.{AutopilotRunner, Board, GitHubPR, Governor, QuotaProbe, ReportCardRunner, Reviewer, ReviewPolicy, Triage}
   alias CrescendoMaster.Cluster.{FanOut, LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.WorkItem
@@ -60,6 +60,7 @@ defmodule CrescendoMaster.Orchestrator do
       triaging_keys: MapSet.new(),
       verifying_keys: MapSet.new(),
       autopilot_projects: MapSet.new(),
+      report_card_projects: MapSet.new(),
       held_verifications: %{},
       waiting_reasons: %{},
       live_transcripts: %{}
@@ -81,6 +82,7 @@ defmodule CrescendoMaster.Orchestrator do
        active_count: map_size(state.active_leases),
        triaging_keys: MapSet.to_list(state.triaging_keys),
        verifying_keys: MapSet.to_list(state.verifying_keys),
+       report_card_projects: MapSet.to_list(state.report_card_projects),
        waiting_reasons: state.waiting_reasons,
        live_transcripts: state.live_transcripts
      }, state}
@@ -104,6 +106,11 @@ defmodule CrescendoMaster.Orchestrator do
   def handle_info({:autopilot_done, project_id}, state) do
     broadcast({:board_updated, project_id})
     {:noreply, %{state | autopilot_projects: MapSet.delete(state.autopilot_projects, project_id)}}
+  end
+
+  def handle_info({:report_card_done, project_id}, state) do
+    broadcast({:board_updated, project_id})
+    {:noreply, %{state | report_card_projects: MapSet.delete(state.report_card_projects, project_id)}}
   end
 
   def handle_info({:verify_done, key, sha, outcome}, state) do
@@ -173,15 +180,93 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp tick_project(state, project) do
     state
+    |> maybe_advance_report_card_cycle(project)
     |> maybe_autopilot_project(project)
     |> maybe_triage_project(project)
     |> maybe_dispatch_project(project)
     |> maybe_verify_project(project)
   end
 
+  defp maybe_advance_report_card_cycle(%{auto_autopilot: false} = state, _project), do: state
+
+  defp maybe_advance_report_card_cycle(state, project) do
+    if ReportCardRunner.enabled?(project) do
+      project_active_leases =
+        Enum.count(state.active_leases, fn {_lid, meta} -> meta.project_id == project.id end)
+
+      case ReportCardRunner.evaluate_cycle_health(project) do
+        {:closed, cycle} ->
+          Logger.info("Closed Cycle ##{cycle.cycle_number} for #{project.id} (#{cycle.state}: #{cycle.close_reason})")
+          state = cancel_project_leases(state, project.id, "cycle_#{cycle.state}")
+          broadcast({:board_updated, project.id})
+          state
+
+        {action, _} when action in [:ready_for_new_cycle, :report_card_pending] ->
+          if project_active_leases == 0 and not MapSet.member?(state.report_card_projects, project.id) do
+            launch_report_card_task(state, project)
+          else
+            state
+          end
+
+        _ ->
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp launch_report_card_task(state, project) do
+    parent = self()
+    state_root = state.state_root
+
+    {:ok, _} =
+      Task.Supervisor.start_child(state.bg_sup, fn ->
+        try do
+          Logger.info("Launching live Report Card cycle for project #{project.id}")
+
+          case ReportCardRunner.run_cycle_report_card(project, state_root: state_root) do
+            {:ok, res} ->
+              Logger.info(
+                "Report Card Cycle ##{res.cycle.cycle_number} for #{project.id}: created=#{length(res.created)}, skipped=#{length(res.skipped)}, published=#{res.published_sha || "none"}"
+              )
+
+            {:error, reason} ->
+              Logger.warning("Report Card cycle failed for #{project.id}: #{inspect(reason)}")
+          end
+        rescue
+          e -> Logger.error("Report Card cycle crashed for #{project.id}: #{Exception.message(e)}")
+        after
+          send(parent, {:report_card_done, project.id})
+        end
+      end)
+
+    %{state | report_card_projects: MapSet.put(state.report_card_projects, project.id)}
+  end
+
+  defp cancel_project_leases(state, project_id, reason) do
+    {to_cancel, keep} =
+      Enum.split_with(state.active_leases, fn {_lid, meta} -> meta.project_id == project_id end)
+
+    Enum.each(to_cancel, fn {lid, meta} ->
+      LeaseManager.cancel(lid, reason, state.lease_manager)
+      Governor.release(meta.project_id, meta.item_key, state.governor)
+    end)
+
+    %{state | active_leases: Map.new(keep)}
+  end
+
   defp maybe_autopilot_project(%{auto_autopilot: false} = state, _project), do: state
 
   defp maybe_autopilot_project(state, project) do
+    if ReportCardRunner.enabled?(project) do
+      state
+    else
+      do_maybe_autopilot_project(state, project)
+    end
+  end
+
+  defp do_maybe_autopilot_project(state, project) do
     project_active_leases =
       Enum.count(state.active_leases, fn {_lid, meta} -> meta.project_id == project.id end)
 
@@ -621,11 +706,17 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp apply_failed_delivery(item, status, payload) do
     if item.attempt_count >= item.max_attempts do
-      _ =
+      reason = "exhausted #{item.max_attempts} attempts: #{payload["error"] || status}"
+
+      {:ok, retired} =
         Board.update_work_item(item, %{
           state: "retired",
-          retired_reason: "exhausted #{item.max_attempts} attempts: #{payload["error"] || status}"
+          retired_reason: reason
         })
+
+      if project = Board.get_project(item.project_id) do
+        ReportCardRunner.close_retired_pr(project, retired, reason)
+      end
     else
       _ = Board.update_work_item(item, %{state: "ready"})
 

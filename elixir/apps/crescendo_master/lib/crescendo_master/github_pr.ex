@@ -133,6 +133,21 @@ defmodule CrescendoMaster.GitHubPR do
     end
   end
 
+  @doc "Closes an unmerged PR (e.g. retired or cycle-timed-out item) with an explanation comment and deletes its branch."
+  @spec close_pr(String.t(), integer() | String.t(), String.t(), keyword()) :: :ok | {:error, term()}
+  def close_pr(repo_slug, pr_number, comment, opts \\ []) when is_binary(repo_slug) and is_binary(comment) do
+    gh = Keyword.get(opts, :gh_command, "gh")
+    delete_branch? = Keyword.get(opts, :delete_branch, true)
+    base_args = ["pr", "close", to_string(pr_number), "--repo", repo_slug, "--comment", comment]
+    args = if delete_branch?, do: base_args ++ ["--delete-branch"], else: base_args
+
+    case ProcessControl.run(gh, args, timeout_ms: 45_000, stdin: :null) do
+      {:ok, {_out, 0}} -> :ok
+      {:ok, {out, code}} -> {:error, {:gh_pr_close_failed, code, String.slice(out, 0, 400)}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp run_gh_json(gh, args) do
     case ProcessControl.run(gh, args, timeout_ms: 30_000, stdin: :null) do
       {:ok, {out, 0}} -> Jason.decode(out)

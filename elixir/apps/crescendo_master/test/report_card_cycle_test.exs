@@ -1,0 +1,230 @@
+defmodule CrescendoMaster.ReportCardCycleTest do
+  use CrescendoMaster.DataCase, async: false
+
+  alias CrescendoMaster.{Board, MCPServer, ReportCardRunner}
+
+  setup do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_rc_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, project} =
+      Board.upsert_project(%{
+        id: "metalrain",
+        name: "MetalRain",
+        repo_slug: "ahammer/metalrain",
+        default_branch: "main",
+        config_json: %{
+          "delivery_mode" => "github_pr",
+          "report_card" => %{
+            "enabled" => true,
+            "batch_size" => 5,
+            "max_cycle_hours" => 4.0,
+            "max_attempts" => 3,
+            "cooldown_cycles" => 2,
+            "max_per_category" => 2,
+            "category_caps" => %{"architecture_modularization" => 1},
+            "publish_path" => "docs/project-report-card.md",
+            "publish_to_main" => true,
+            "probes" => [
+              %{"name" => "gpu_check", "command" => "echo ok"},
+              %{"name" => "docs_check", "command" => "echo fail"}
+            ]
+          }
+        }
+      })
+
+    {:ok, tmp: tmp, project: project}
+  end
+
+  test "select_balanced_batch enforces category caps, disjoint paths, and 2-cycle retired cooldown", %{project: project} do
+    cfg = ReportCardRunner.config(project)
+
+    retired = [
+      %CrescendoMaster.Schema.WorkItem{key: "CR-1", title: "Fix flaky GPU probe", state: "retired"}
+    ]
+
+    proposals = [
+      %{
+        "title" => "Modularize file A",
+        "category" => "architecture_modularization",
+        "touched_paths" => ["src/a.rs"],
+        "composite_score" => 4.9
+      },
+      %{
+        "title" => "Modularize file B (should hit cap=1)",
+        "category" => "architecture_modularization",
+        "touched_paths" => ["src/b.rs"],
+        "composite_score" => 4.8
+      },
+      %{
+        "title" => "Fix flaky GPU probe",
+        "category" => "correctness_tests",
+        "touched_paths" => ["src/gpu.rs"],
+        "composite_score" => 4.7
+      },
+      %{
+        "title" => "Fix startup latency",
+        "category" => "performance_budgets",
+        "touched_paths" => ["src/startup.rs"],
+        "composite_score" => 4.6
+      },
+      %{
+        "title" => "Overlapping startup tweak",
+        "category" => "debt_cruft",
+        "touched_paths" => ["src/startup.rs"],
+        "composite_score" => 4.5
+      },
+      %{
+        "title" => "Fix Sandbox inspector speech",
+        "category" => "sandbox_ux_dx",
+        "touched_paths" => ["src/inspector.rs"],
+        "composite_score" => 4.4
+      }
+    ]
+
+    res = ReportCardRunner.select_balanced_batch(proposals, [], [], retired, cfg)
+    titles = Enum.map(res.selected, & &1["title"])
+
+    assert titles == ["Modularize file A", "Fix startup latency", "Fix Sandbox inspector speech"]
+    skip_reasons = Map.new(res.skipped, &{&1.title, &1.reason})
+    assert skip_reasons["Modularize file B (should hit cap=1)"] == "category_cap_reached:architecture_modularization"
+    assert skip_reasons["Fix flaky GPU probe"] == "retired_cooldown"
+    assert skip_reasons["Overlapping startup tweak"] == "overlapping_touched_paths"
+  end
+
+  test "full cycle lifecycle: draining -> report_card -> executing -> 4h timeout closes PRs -> next report card enforces cooldown",
+       %{tmp: tmp, project: project} do
+    # 1. Pre-cycle legacy item drains first before Cycle 1 starts
+    {:ok, legacy} = Board.create_work_item(%{project_id: project.id, title: "Legacy item", state: "in_progress"})
+    assert {:draining, 1} = ReportCardRunner.evaluate_cycle_health(project)
+
+    {:ok, _} = Board.update_work_item(legacy, %{state: "done"})
+    assert {:ready_for_new_cycle, nil} = ReportCardRunner.evaluate_cycle_health(project)
+
+    # 2. Run Cycle 1 Report Card with mocked probes, agent, and publisher
+    t0 = ~U[2026-12-12 00:00:00.000000Z]
+
+    probe_runner = fn probe, _ws, ev_dir, _env ->
+      status = if probe["name"] == "gpu_check", do: "passed", else: "failed"
+
+      %{
+        "status" => status,
+        "exit_code" => if(status == "passed", do: 0, else: 1),
+        "duration_ms" => 42,
+        "summary" => status,
+        "log_path" => Path.join(ev_dir, "p.log")
+      }
+    end
+
+    agent_runner = fn _proj, _ws, _prompt, _sr ->
+      {:ok,
+       %{
+         "summary" => "Cycle 1 found 1 doc contract failure and startup bottleneck",
+         "ratings" => %{
+           "engine.budgets" => %{"status" => "red", "observed" => "9.4s cold startup", "gap" => "shader prep"},
+           "sandbox.workflow" => %{"status" => "yellow", "observed" => "orphan doc", "gap" => "docs check"}
+         },
+         "report_card_markdown" => "# Updated Report Card\nCycle 1 live assessment.\n",
+         "proposals" => [
+           %{
+             "title" => "Fix orphan screenshot README doc failure",
+             "category" => "debt_cruft",
+             "touched_paths" => ["docs/references/README.md"],
+             "description" => "Resolve docs check orphan",
+             "acceptance_criteria" => "cargo xtask docs check passes",
+             "complexity" => "routine",
+             "risk" => "low",
+             "platform" => "linux",
+             "required_capabilities" => [],
+             "composite_score" => 4.8,
+             "rationale" => "Live docs_check probe failed"
+           },
+           %{
+             "title" => "Cut Rolling Hills cold startup",
+             "category" => "performance_budgets",
+             "touched_paths" => ["crates/world/src/startup.rs"],
+             "description" => "Optimize startup",
+             "acceptance_criteria" => "Faster startup",
+             "complexity" => "complex",
+             "risk" => "normal",
+             "platform" => "linux",
+             "required_capabilities" => ["gpu"],
+             "composite_score" => 4.6,
+             "rationale" => "engine.budgets red"
+           }
+         ]
+       }}
+    end
+
+    publisher = fn _proj, _cycle, _ws, _sha, _md, _cfg -> {:ok, "deadbeef1234"} end
+
+    assert {:ok, res} =
+             ReportCardRunner.run_cycle_report_card(project,
+               state_root: tmp,
+               workspace: tmp,
+               now: t0,
+               open_prs: [],
+               probe_runner: probe_runner,
+               agent_runner: agent_runner,
+               publisher: publisher
+             )
+
+    assert res.cycle.cycle_number == 1
+    assert res.cycle.state == "executing"
+    assert res.published_sha == "deadbeef1234"
+    assert length(res.created) == 2
+    assert res.cycle.metrics["probe_pass_count"] == 1
+    assert res.cycle.metrics["probe_fail_count"] == 1
+
+    # Verify MCP crescendo_cycle_status exposes structured cycle & report card
+    st = %{initialized: true, operator: false, state_root: tmp}
+
+    {reply, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 10,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_cycle_status", "arguments" => %{"project_id" => "metalrain"}}
+        },
+        st
+      )
+
+    assert reply["result"]["isError"] == false
+    [first_cycle | _] = reply["result"]["structuredContent"].cycles
+    assert first_cycle.cycle_number == 1
+    assert first_cycle.report_card.published_sha == "deadbeef1234"
+
+    # 3. Complete item 1, leave item 2 stuck with an open PR, advance clock past 4h deadline
+    [item1, item2] = res.created
+    {:ok, _} = Board.update_work_item(item1, %{state: "done"})
+    {:ok, _} = Board.update_work_item(item2, %{state: "in_progress", pr_number: 9999})
+
+    assert {:executing, _} = ReportCardRunner.evaluate_cycle_health(project, now: DateTime.add(t0, 3600, :second))
+
+    parent = self()
+
+    closer = fn repo, pr, msg ->
+      send(parent, {:closed_pr, repo, pr, msg})
+      :ok
+    end
+
+    assert {:closed, timed_out_cycle} =
+             ReportCardRunner.evaluate_cycle_health(project,
+               now: DateTime.add(t0, 4 * 3600 + 60, :second),
+               pr_closer: closer
+             )
+
+    assert timed_out_cycle.state == "timed_out"
+    assert timed_out_cycle.metrics["items_done"] == 1
+    assert timed_out_cycle.metrics["items_retired"] == 1
+    assert timed_out_cycle.metrics["items_timed_out"] == 1
+    assert_received {:closed_pr, "ahammer/metalrain", 9999, _}
+
+    # 4. Retired item is now on 2-cycle cooldown
+    cooldown = Board.recent_retired_cycle_items(project.id, 2)
+    assert Enum.map(cooldown, & &1.key) == [item2.key]
+    assert {:ready_for_new_cycle, nil} = ReportCardRunner.evaluate_cycle_health(project)
+  end
+end

@@ -102,6 +102,7 @@ defmodule CrescendoMaster.Config do
       "hooks" => cfg["hooks"] || %{},
       "verification" => cfg["verification"] || %{},
       "autopilot" => cfg["autopilot"] || %{},
+      "report_card" => cfg["report_card"] || %{},
       "env" => cfg["env"] || %{},
       "delivery_mode" => to_string(cfg["delivery_mode"] || "github_pr"),
       "local_repo_path" => cfg["local_repo_path"]

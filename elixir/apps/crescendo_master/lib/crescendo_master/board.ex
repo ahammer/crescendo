@@ -16,8 +16,10 @@ defmodule CrescendoMaster.Board do
   alias CrescendoMaster.Schema.{
     CouncilBallot,
     CouncilSession,
+    Cycle,
     Project,
     QuotaSnapshot,
+    ReportCard,
     Review,
     Run,
     Scorecard,
@@ -394,6 +396,117 @@ defmodule CrescendoMaster.Board do
   defp next_work_item_key do
     max_id = Repo.one(from(w in WorkItem, select: max(w.id))) || 0
     "CR-#{max_id + 1}"
+  end
+
+  # --- Cycles & Report Cards ---
+
+  @doc "Returns the currently active (`report_card` or `executing`) cycle for `project_id`, if any."
+  @spec active_cycle(String.t()) :: Cycle.t() | nil
+  def active_cycle(project_id) when is_binary(project_id) do
+    from(c in Cycle,
+      where: c.project_id == ^project_id and c.state in ["report_card", "executing"],
+      order_by: [desc: c.cycle_number],
+      limit: 1,
+      preload: [:report_card]
+    )
+    |> Repo.one()
+  end
+
+  @doc "Starts a new sequential cycle for `project_id` in state `report_card`."
+  @spec start_cycle(String.t(), map()) :: {:ok, Cycle.t()} | {:error, Ecto.Changeset.t()}
+  def start_cycle(project_id, attrs \\ %{}) when is_binary(project_id) and is_map(attrs) do
+    max_num =
+      from(c in Cycle, where: c.project_id == ^project_id, select: max(c.cycle_number))
+      |> Repo.one() || 0
+
+    params =
+      attrs
+      |> normalize_keys()
+      |> Map.put("project_id", project_id)
+      |> Map.put("cycle_number", max_num + 1)
+      |> Map.put_new("state", "report_card")
+      |> Map.put_new("started_at", DateTime.utc_now())
+
+    %Cycle{} |> Cycle.changeset(params) |> Repo.insert()
+  end
+
+  @doc "Updates a cycle's state, deadline, close reason, or persisted metrics."
+  @spec update_cycle(Cycle.t(), map()) :: {:ok, Cycle.t()} | {:error, Ecto.Changeset.t()}
+  def update_cycle(%Cycle{} = cycle, attrs) when is_map(attrs) do
+    cycle |> Cycle.changeset(normalize_keys(attrs)) |> Repo.update()
+  end
+
+  @doc "Lists cycles ordered newest first, optionally filtered by `project_id`."
+  @spec list_cycles(keyword()) :: [Cycle.t()]
+  def list_cycles(opts \\ []) do
+    project_id = Keyword.get(opts, :project_id)
+    limit = Keyword.get(opts, :limit, 20)
+
+    base = from(c in Cycle, order_by: [desc: c.cycle_number, desc: c.inserted_at], limit: ^limit, preload: [:report_card])
+    query = if is_binary(project_id), do: from(c in base, where: c.project_id == ^project_id), else: base
+    Repo.all(query)
+  end
+
+  @doc "Persists a Report Card linked to a cycle."
+  @spec record_report_card(map()) :: {:ok, ReportCard.t()} | {:error, Ecto.Changeset.t()}
+  def record_report_card(attrs) when is_map(attrs) do
+    %ReportCard{} |> ReportCard.changeset(normalize_keys(attrs)) |> Repo.insert()
+  end
+
+  @doc "Returns the most recent Report Card for `project_id`, if any."
+  @spec latest_report_card(String.t()) :: ReportCard.t() | nil
+  def latest_report_card(project_id) when is_binary(project_id) do
+    from(rc in ReportCard,
+      where: rc.project_id == ^project_id,
+      order_by: [desc: rc.inserted_at],
+      limit: 1,
+      preload: [:cycle]
+    )
+    |> Repo.one()
+  end
+
+  @doc "Lists all work items belonging to a specific cycle."
+  @spec list_cycle_work_items(integer()) :: [WorkItem.t()]
+  def list_cycle_work_items(cycle_id) when is_integer(cycle_id) do
+    from(w in WorkItem, where: w.cycle_id == ^cycle_id, order_by: [asc: w.id])
+    |> Repo.all()
+  end
+
+  @doc "Returns retired work items from the most recent `cooldown_cycles` closed cycles for cooldown enforcement."
+  @spec recent_retired_cycle_items(String.t(), non_neg_integer()) :: [WorkItem.t()]
+  def recent_retired_cycle_items(_project_id, 0), do: []
+
+  def recent_retired_cycle_items(project_id, cooldown_cycles) when is_binary(project_id) and cooldown_cycles > 0 do
+    recent_cycle_ids =
+      from(c in Cycle,
+        where: c.project_id == ^project_id and c.state in ["completed", "timed_out"],
+        order_by: [desc: c.cycle_number],
+        limit: ^cooldown_cycles,
+        select: c.id
+      )
+      |> Repo.all()
+
+    if recent_cycle_ids == [] do
+      []
+    else
+      from(w in WorkItem,
+        where: w.project_id == ^project_id and w.cycle_id in ^recent_cycle_ids and w.state == "retired",
+        order_by: [desc: w.updated_at]
+      )
+      |> Repo.all()
+    end
+  end
+
+  @doc "Computes total estimated spend (micro-USD) across all runs belonging to work items in `cycle_id`."
+  @spec cycle_spend_micro(integer()) :: non_neg_integer()
+  def cycle_spend_micro(cycle_id) when is_integer(cycle_id) do
+    from(r in Run,
+      join: w in WorkItem,
+      on: w.id == r.work_item_id,
+      where: w.cycle_id == ^cycle_id,
+      select: coalesce(sum(r.estimated_cost_usd_micro), 0)
+    )
+    |> Repo.one() || 0
   end
 
   defp attach_initial_dependencies!(_item, []), do: :ok

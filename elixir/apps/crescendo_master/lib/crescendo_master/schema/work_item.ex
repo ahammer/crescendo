@@ -32,9 +32,11 @@ defmodule CrescendoMaster.Schema.WorkItem do
     field(:author_model, :string)
     field(:author_family, :string)
     field(:retired_reason, :string)
+    field(:category, :string)
     field(:metadata, :map, default: %{})
 
     belongs_to(:project, CrescendoMaster.Schema.Project, type: :string)
+    belongs_to(:cycle, CrescendoMaster.Schema.Cycle)
     has_many(:scorecards, CrescendoMaster.Schema.Scorecard)
     has_many(:runs, CrescendoMaster.Schema.Run)
     has_many(:reviews, CrescendoMaster.Schema.Review)
@@ -76,6 +78,8 @@ defmodule CrescendoMaster.Schema.WorkItem do
       :author_model,
       :author_family,
       :retired_reason,
+      :cycle_id,
+      :category,
       :metadata
     ])
     |> validate_required([:key, :project_id, :title, :state, :source, :platform])

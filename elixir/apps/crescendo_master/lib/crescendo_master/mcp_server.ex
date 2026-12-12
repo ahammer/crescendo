@@ -8,7 +8,7 @@ defmodule CrescendoMaster.MCPServer do
   """
 
   alias CrescendoCore.MCP.JsonRpc
-  alias CrescendoMaster.{AutopilotRunner, Board, Council, Governor, QuotaProbe}
+  alias CrescendoMaster.{AutopilotRunner, Board, Council, Governor, QuotaProbe, ReportCardRunner}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
   alias CrescendoMasterWeb.Transcript
@@ -222,6 +222,20 @@ defmodule CrescendoMaster.MCPServer do
         false,
         %{"project_id" => %{"type" => "string"}},
         ["project_id"]
+      ),
+      tool(
+        "crescendo_cycle_status",
+        "Read active and recent Report Card cycles, metrics, and latest pillar ratings for a project.",
+        true,
+        %{"project_id" => %{"type" => "string"}, "limit" => %{"type" => "integer"}},
+        []
+      ),
+      tool(
+        "crescendo_report_card_run",
+        "Trigger an immediate live Report Card probe + assessment cycle for an enabled project.",
+        false,
+        %{"project_id" => %{"type" => "string"}},
+        ["project_id"]
       )
     ]
   end
@@ -296,7 +310,60 @@ defmodule CrescendoMaster.MCPServer do
     {:ok, PolicyState.frontier_status(state_root(state))}
   end
 
+  defp call_tool("crescendo_cycle_status", args, _state) do
+    opts =
+      [limit: args["limit"] || 10]
+      |> then(fn o -> if is_binary(args["project_id"]), do: Keyword.put(o, :project_id, args["project_id"]), else: o end)
+
+    cycles =
+      Board.list_cycles(opts)
+      |> Enum.map(fn c ->
+        rc = if Ecto.assoc_loaded?(c.report_card), do: c.report_card, else: nil
+
+        %{
+          cycle_number: c.cycle_number,
+          project_id: c.project_id,
+          state: c.state,
+          deadline_at: c.deadline_at,
+          closed_at: c.closed_at,
+          close_reason: c.close_reason,
+          metrics: c.metrics,
+          report_card:
+            if(rc,
+              do: %{
+                source_sha: rc.source_sha,
+                published_sha: rc.published_sha,
+                summary: rc.summary,
+                ratings: rc.ratings,
+                evidence_dir: rc.evidence_dir
+              }
+            )
+        }
+      end)
+
+    {:ok, %{cycles: cycles}}
+  end
+
   defp call_tool(_name, _args, %{operator: false}), do: {:error, "operator session required for mutations"}
+
+  defp call_tool("crescendo_report_card_run", %{"project_id" => project_id}, state) do
+    case Board.get_project(project_id) do
+      nil ->
+        {:error, "project #{project_id} not found"}
+
+      project ->
+        with {:ok, res} <- ReportCardRunner.run_cycle_report_card(project, state_root: state_root(state)) do
+          {:ok,
+           %{
+             cycle_number: res.cycle.cycle_number,
+             state: res.cycle.state,
+             created: Enum.map(res.created, &%{key: &1.key, category: &1.category, title: &1.title, score: &1.priority_score}),
+             skipped: res.skipped,
+             published_sha: res.published_sha
+           }}
+        end
+    end
+  end
 
   defp call_tool("crescendo_autopilot_run", %{"project_id" => project_id}, state) do
     case Board.get_project(project_id) do

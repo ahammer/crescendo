@@ -44,6 +44,7 @@ defmodule CrescendoMasterWeb.ApiController do
       governor: safe_call(fn -> Governor.snapshot() end, %{}),
       quota: safe_call(fn -> QuotaProbe.status() end, %{pool_states: %{}, snapshots: %{}}),
       summary: safe_call(fn -> Board.cycle_summary(hours: 24) end, %{}),
+      cycles: safe_call(fn -> Enum.map(Board.list_cycles(limit: 10), &serialize_cycle/1) end, []),
       work_items: safe_call(fn -> Enum.map(Board.list_work_items(limit: 50), &serialize_item/1) end, [])
     }
 
@@ -156,12 +157,42 @@ defmodule CrescendoMasterWeb.ApiController do
     %{
       key: i.key,
       project_id: i.project_id,
+      cycle_id: i.cycle_id,
+      category: i.category,
       state: i.state,
       title: i.title,
       platform: i.platform,
       priority_score: i.priority_score,
       author_provider: i.author_provider,
       pr_url: i.pr_url
+    }
+  end
+
+  defp serialize_cycle(c) do
+    rc = if Ecto.assoc_loaded?(c.report_card), do: c.report_card, else: nil
+
+    %{
+      id: c.id,
+      project_id: c.project_id,
+      cycle_number: c.cycle_number,
+      state: c.state,
+      target_batch_size: c.target_batch_size,
+      started_at: c.started_at,
+      execution_started_at: c.execution_started_at,
+      deadline_at: c.deadline_at,
+      closed_at: c.closed_at,
+      close_reason: c.close_reason,
+      metrics: c.metrics,
+      report_card:
+        if(rc,
+          do: %{
+            source_sha: rc.source_sha,
+            published_sha: rc.published_sha,
+            summary: rc.summary,
+            ratings: rc.ratings,
+            evidence_dir: rc.evidence_dir
+          }
+        )
     }
   end
 

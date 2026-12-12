@@ -72,6 +72,34 @@ defmodule CrescendoMasterWeb.DashboardLive do
     </section>
 
     <div class="card">
+      <h2>Report Card Cycles</h2>
+      <%= if @cycles == [] do %>
+        <div class="muted">No report card cycles recorded yet.</div>
+      <% else %>
+        <table>
+          <thead>
+            <tr><th>Cycle</th><th>Project</th><th>State</th><th>Landed / Total</th><th>Categories</th><th>Published SHA</th><th>Summary</th></tr>
+          </thead>
+          <tbody>
+            <%= for c <- @cycles do %>
+              <% m = c.metrics || %{} %>
+              <% rc = if Ecto.assoc_loaded?(c.report_card), do: c.report_card, else: nil %>
+              <tr>
+                <td><strong>#<%= c.cycle_number %></strong></td>
+                <td><%= c.project_id %></td>
+                <td><span class={"badge " <> cycle_class(c.state)}><%= c.state %></span></td>
+                <td><%= m["items_done"] || 0 %> / <%= m["items_total"] || c.target_batch_size %> (ret: <%= m["items_retired"] || 0 %>)</td>
+                <td class="muted"><%= format_categories(m["category_counts"]) %></td>
+                <td class="muted"><%= if(rc && rc.published_sha, do: String.slice(rc.published_sha, 0, 9), else: "-") %></td>
+                <td><%= if(rc, do: String.slice(rc.summary || "", 0, 120), else: c.close_reason || "-") %></td>
+              </tr>
+            <% end %>
+          </tbody>
+        </table>
+      <% end %>
+    </div>
+
+    <div class="card">
       <h2>Native Work Board &amp; Inbox Scorecards</h2>
       <table>
         <thead>
@@ -103,6 +131,7 @@ defmodule CrescendoMasterWeb.DashboardLive do
       governor: safe(fn -> Governor.snapshot() end, %{}),
       quota: safe(fn -> QuotaProbe.status() end, %{pool_states: %{}, snapshots: %{}}),
       items: safe(fn -> Board.list_work_items(limit: 50) end, []),
+      cycles: safe(fn -> Board.list_cycles(limit: 8) end, []),
       gain: PolicyState.gain_status(state_root),
       frontier: PolicyState.frontier_status(state_root)
     )
@@ -117,6 +146,17 @@ defmodule CrescendoMasterWeb.DashboardLive do
   defp status_class(:online), do: "ok"
   defp status_class(:draining), do: "warn"
   defp status_class(_), do: "err"
+
+  defp cycle_class("completed"), do: "ok"
+  defp cycle_class("executing"), do: "ok"
+  defp cycle_class("report_card"), do: "warn"
+  defp cycle_class(_), do: "err"
+
+  defp format_categories(map) when is_map(map) and map_size(map) > 0 do
+    Enum.map_join(map, ", ", fn {k, v} -> "#{k}:#{v}" end)
+  end
+
+  defp format_categories(_), do: "-"
 
   defp pool_class(:ok), do: "ok"
   defp pool_class(:soft_limit), do: "warn"
