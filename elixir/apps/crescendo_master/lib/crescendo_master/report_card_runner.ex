@@ -99,11 +99,11 @@ defmodule CrescendoMaster.ReportCardRunner do
 
     %{
       enabled: raw["enabled"] == true,
-      batch_size: clamp_int(raw["batch_size"], 9, 1, 20),
+      batch_size: clamp_int(raw["batch_size"], 9, 1, 30),
       max_cycle_hours: parse_positive_float(raw["max_cycle_hours"], 4.0),
       max_attempts: clamp_int(raw["max_attempts"], 3, 1, 10),
       cooldown_cycles: clamp_int(raw["cooldown_cycles"], 2, 0, 10),
-      max_per_category: clamp_int(raw["max_per_category"], 3, 1, 10),
+      max_per_category: clamp_int(raw["max_per_category"], 3, 1, 20),
       category_caps: normalize_category_caps(raw["category_caps"] || %{"architecture_modularization" => 2}),
       publish_path: to_string(raw["publish_path"] || "docs/project-report-card.md"),
       publish_to_main: Map.get(raw, "publish_to_main", true) == true,
@@ -316,7 +316,11 @@ defmodule CrescendoMaster.ReportCardRunner do
   defp ensure_report_card_cycle(project, cfg, now) do
     case Board.active_cycle(project.id) do
       %Cycle{state: "report_card"} = existing ->
-        {:ok, existing}
+        if existing.target_batch_size != cfg.batch_size do
+          Board.update_cycle(existing, %{target_batch_size: cfg.batch_size})
+        else
+          {:ok, existing}
+        end
 
       _ ->
         Board.start_cycle(project.id, %{
@@ -477,7 +481,7 @@ defmodule CrescendoMaster.ReportCardRunner do
          {:ok, mod} <- Provider.module_for(route.provider),
          {:ok, session} <- mod.start_session(workspace, model: route.model, effort: route.effort, mode: :read_only) do
       try do
-        case mod.run_turn(session, prompt, json_schema: @report_card_schema, timeout_ms: 420_000) do
+        case mod.run_turn(session, prompt, json_schema: @report_card_schema, timeout_ms: 600_000) do
           {:ok, %{status: :ok, structured_output: %{} = out} = res, _} ->
             if res.cost_usd_micro > 0, do: safe_record_spend(route.pool_id, res.cost_usd_micro)
             {:ok, out}
@@ -746,7 +750,7 @@ defmodule CrescendoMaster.ReportCardRunner do
     ## Mission & Strict Rules
     1. Assess the project's REAL release quality from the freshly executed Live Probes below (GPU/Vulkan, headless Sandbox renders, performance benchmarks, scenarios, docs/contracts/graph lint, compiler warnings, ignored tests) alongside the charter, roadmap, bottlenecks, and prior cycle outcomes.
     2. Produce an updated `report_card_markdown` for `#{cfg.publish_path}` that preserves its canonical structure, records the observed Cycle ##{cycle.cycle_number} SHA (`#{source_sha || "HEAD"}`), real probe outcomes, regressions/improvements, and open gaps. Do NOT invent measurements or link non-existent repo files (only link files that already exist in the repo!).
-    3. Propose **#{cfg.batch_size}** (aim for 8–10, up to #{cfg.batch_size + 2} candidates so portfolio caps can filter cleanly) **FLAT, INDEPENDENT** engineering work items that repay a **WIDE RANGE OF DEBT**:
+    3. Propose **#{cfg.batch_size}** to **#{cfg.batch_size + 4}** **FLAT, INDEPENDENT** engineering work items (extra candidates allow portfolio caps and disjoint-path filtering to still fill the full **#{cfg.batch_size}**-item batch) that repay a **WIDE RANGE OF DEBT**:
        - ZERO intra-cycle dependencies: every item must merge independently onto `main` in parallel.
        - DISJOINT file ownership: list concrete `touched_paths` for each item so no two items in this cycle touch the same files.
        - ENFORCED PORTFOLIO MIX across categories `#{inspect(@categories)}`:
@@ -754,7 +758,7 @@ defmodule CrescendoMaster.ReportCardRunner do
          * No single category may exceed **#{cfg.max_per_category}** items.
          * Prioritize real red/yellow live-probe failures first (e.g. `docs check` failures, `graphs lint` errors/advisories, compiler warnings, failing scenarios, performance bottlenecks, Sandbox UX/diagnostics/MCP debt, ignored tests, dead code/cruft).
        - COOLDOWN: do NOT re-propose any retired item listed in the Cooldown section unless you explicitly shrink/decompose its scope and explain why in `re_scoped_reason`.
-       - Stay in READ-ONLY mode: make at most 8 focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
+       - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size, 8), 20)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
 
     ## Live Probe Results (freshly executed on `#{source_sha || "HEAD"}`)
     #{probes_md}
