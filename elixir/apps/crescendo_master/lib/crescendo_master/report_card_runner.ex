@@ -163,7 +163,7 @@ defmodule CrescendoMaster.ReportCardRunner do
          {:ok, workspace} <- prepare_report_card_workspace(project, state_root, opts),
          source_sha = read_head_sha(workspace),
          evidence_dir = Path.join([state_root, "evidence", project.id, "cycles", "cycle-#{cycle.cycle_number}"]),
-         :ok <- File.mkdir_p(evidence_dir),
+         :ok <- reset_evidence_dir(evidence_dir),
          probe_results = run_probes(project, workspace, evidence_dir, cfg.probes, opts),
          {:ok, agent_out} <- run_report_card_agent(project, cycle, workspace, source_sha, probe_results, cfg, state_root, opts) do
       finalize_report_card(project, cycle, workspace, source_sha, evidence_dir, probe_results, agent_out, cfg, opts)
@@ -371,15 +371,63 @@ defmodule CrescendoMaster.ReportCardRunner do
     end
   end
 
+  defp reset_evidence_dir(dir) do
+    _ = File.rm_rf(dir)
+    File.mkdir_p(dir)
+  end
+
   defp run_probes(project, workspace, evidence_dir, probes, opts) do
     runner = Keyword.get(opts, :probe_runner, &default_probe_runner/4)
     base_env = expand_probe_env(project, evidence_dir)
 
-    Map.new(probes, fn probe ->
-      name = to_string(probe["name"] || probe[:name] || "probe")
-      res = runner.(probe, workspace, evidence_dir, base_env)
-      {name, res}
+    probes
+    |> chunk_probe_groups()
+    |> Enum.reduce(%{}, fn
+      {:seq, probe}, acc ->
+        {name, res} = run_single_probe(probe, workspace, evidence_dir, base_env, runner)
+        Map.put(acc, name, res)
+
+      {:par, group_probes}, acc ->
+        group_probes
+        |> Task.async_stream(
+          &run_single_probe(&1, workspace, evidence_dir, base_env, runner),
+          max_concurrency: min(length(group_probes), 4),
+          timeout: :infinity,
+          ordered: false
+        )
+        |> Enum.reduce(acc, fn
+          {:ok, {name, res}}, inner ->
+            Map.put(inner, name, res)
+
+          {:exit, reason}, inner ->
+            Map.put(inner, "probe_exit_#{System.unique_integer([:positive])}", %{"status" => "error", "summary" => inspect(reason)})
+        end)
     end)
+  end
+
+  defp chunk_probe_groups(probes) do
+    probes
+    |> Enum.chunk_by(fn p ->
+      case p["parallel_group"] || p[:parallel_group] do
+        g when is_binary(g) and g != "" -> {:par, g}
+        _ -> {:seq, make_ref()}
+      end
+    end)
+    |> Enum.map(fn
+      [single] ->
+        case single["parallel_group"] || single[:parallel_group] do
+          g when is_binary(g) and g != "" -> {:par, [single]}
+          _ -> {:seq, single}
+        end
+
+      many ->
+        {:par, many}
+    end)
+  end
+
+  defp run_single_probe(probe, workspace, evidence_dir, base_env, runner) do
+    name = to_string(probe["name"] || probe[:name] || "probe")
+    {name, runner.(probe, workspace, evidence_dir, base_env)}
   end
 
   defp default_probe_runner(probe, workspace, evidence_dir, base_env) do
@@ -436,9 +484,9 @@ defmodule CrescendoMaster.ReportCardRunner do
 
     raw
     |> Map.new(fn {k, v} ->
-      {k, String.replace(to_string(v), "${CRESCENDO_SLOT}", "0")}
+      {k, String.replace(to_string(v), "${CRESCENDO_SLOT}", "report_card")}
     end)
-    |> Map.put("CRESCENDO_SLOT", "0")
+    |> Map.put("CRESCENDO_SLOT", "report_card")
     |> Map.put("CRESCENDO_EVIDENCE_DIR", evidence_dir)
   end
 
@@ -758,7 +806,7 @@ defmodule CrescendoMaster.ReportCardRunner do
          * No single category may exceed **#{cfg.max_per_category}** items.
          * Prioritize real red/yellow live-probe failures first (e.g. `docs check` failures, `graphs lint` errors/advisories, compiler warnings, failing scenarios, performance bottlenecks, Sandbox UX/diagnostics/MCP debt, ignored tests, dead code/cruft).
        - COOLDOWN: do NOT re-propose any retired item listed in the Cooldown section unless you explicitly shrink/decompose its scope and explain why in `re_scoped_reason`.
-       - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size, 8), 20)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
+       - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size, 8), 25)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
 
     ## Live Probe Results (freshly executed on `#{source_sha || "HEAD"}`)
     #{probes_md}

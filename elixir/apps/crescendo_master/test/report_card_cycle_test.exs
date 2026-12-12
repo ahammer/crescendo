@@ -259,4 +259,64 @@ defmodule CrescendoMaster.ReportCardCycleTest do
 
     assert String.trim(File.read!(counter)) == "2"
   end
+
+  test "ReportCardRunner cleans stale evidence_dir, uses dedicated report_card slot, and runs parallel_group probes concurrently" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_rc_par_#{System.unique_integer([:positive])}")
+    repo = Path.join(tmp, "repo")
+    File.mkdir_p!(Path.join(repo, "docs"))
+    File.write!(Path.join(repo, "docs/charter.md"), "# Charter\n")
+    on_exit(fn -> File.rm_rf(tmp) end)
+
+    stale_dir = Path.join([tmp, "evidence", "parproj", "cycles", "cycle-1", "perf"])
+    File.mkdir_p!(stale_dir)
+    File.write!(Path.join(stale_dir, "stale.txt"), "old")
+
+    {:ok, project} =
+      Board.upsert_project(%{
+        id: "parproj",
+        name: "Parallel Probe Proj",
+        repo_slug: "o/r",
+        config_json: %{
+          "env" => %{"CARGO_TARGET_DIR" => "/tmp/target/slot-${CRESCENDO_SLOT}"},
+          "report_card" => %{
+            "enabled" => true,
+            "batch_size" => 25,
+            "max_per_category" => 6,
+            "publish_to_main" => false,
+            "probes" => [
+              %{"name" => "p1", "command" => "true", "parallel_group" => "fast"},
+              %{"name" => "p2", "command" => "true", "parallel_group" => "fast"},
+              %{"name" => "gpu", "command" => "true"}
+            ]
+          }
+        }
+      })
+
+    parent = self()
+
+    probe_runner = fn probe, _ws, ev_dir, env ->
+      send(parent, {:probe_ran, probe["name"], self(), File.exists?(Path.join(ev_dir, "perf/stale.txt")), env})
+      %{"status" => "passed", "duration_ms" => 5, "summary" => "ok"}
+    end
+
+    agent_runner = fn _proj, _ws, _prompt, _sr ->
+      {:ok, %{"summary" => "ok", "ratings" => %{}, "report_card_markdown" => "# RC\n", "proposals" => []}}
+    end
+
+    assert {:ok, _res} =
+             ReportCardRunner.run_cycle_report_card(project,
+               state_root: tmp,
+               workspace: repo,
+               probe_runner: probe_runner,
+               agent_runner: agent_runner,
+               open_prs: []
+             )
+
+    assert_received {:probe_ran, "p1", pid1, false, env1}
+    assert_received {:probe_ran, "p2", pid2, false, _env2}
+    assert_received {:probe_ran, "gpu", _pid3, false, _env3}
+    assert pid1 != pid2
+    assert env1["CRESCENDO_SLOT"] == "report_card"
+    assert env1["CARGO_TARGET_DIR"] == "/tmp/target/slot-report_card"
+  end
 end
