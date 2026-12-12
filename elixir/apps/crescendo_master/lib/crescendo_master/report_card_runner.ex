@@ -36,11 +36,13 @@ defmodule CrescendoMaster.ReportCardRunner do
     "properties" => %{
       "summary" => %{"type" => "string"},
       "ratings" => %{
-        "type" => "object",
-        "additionalProperties" => %{
+        "type" => "array",
+        "items" => %{
           "type" => "object",
-          "required" => ["status", "observed", "gap"],
+          "additionalProperties" => false,
+          "required" => ["area", "status", "observed", "gap"],
           "properties" => %{
+            "area" => %{"type" => "string"},
             "status" => %{"type" => "string", "enum" => ~w(green yellow red unassessed)},
             "observed" => %{"type" => "string"},
             "gap" => %{"type" => "string"}
@@ -64,7 +66,8 @@ defmodule CrescendoMaster.ReportCardRunner do
             "platform",
             "required_capabilities",
             "composite_score",
-            "rationale"
+            "rationale",
+            "re_scoped_reason"
           ],
           "properties" => %{
             "title" => %{"type" => "string"},
@@ -306,6 +309,23 @@ defmodule CrescendoMaster.ReportCardRunner do
   defp count_by_category(items) do
     Enum.frequencies_by(items, &(&1.category || "uncategorized"))
   end
+
+  defp normalize_ratings(ratings) when is_map(ratings), do: ratings
+
+  defp normalize_ratings(ratings) when is_list(ratings) do
+    Map.new(ratings, fn r ->
+      area = to_string(r["area"] || "general")
+
+      {area,
+       %{
+         "status" => to_string(r["status"] || "unassessed"),
+         "observed" => to_string(r["observed"] || ""),
+         "gap" => to_string(r["gap"] || "")
+       }}
+    end)
+  end
+
+  defp normalize_ratings(_), do: %{}
 
   defp count_in_flight_items(project_id) do
     Board.list_work_items(project_id: project_id, limit: 100)
@@ -581,7 +601,7 @@ defmodule CrescendoMaster.ReportCardRunner do
         source_sha: source_sha,
         published_sha: published_sha,
         summary: to_string(agent_out["summary"] || ""),
-        ratings: agent_out["ratings"] || %{},
+        ratings: normalize_ratings(agent_out["ratings"]),
         probe_results: probe_results,
         evidence_dir: evidence_dir,
         markdown: markdown

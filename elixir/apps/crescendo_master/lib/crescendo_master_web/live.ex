@@ -101,6 +101,46 @@ defmodule CrescendoMasterWeb.DashboardLive do
     </div>
 
     <div class="card">
+      <h2>Model Cost &amp; Efficiency (24h)</h2>
+      <%= if @model_costs == [] do %>
+        <div class="muted">No model runs recorded in the last 24h.</div>
+      <% else %>
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Provider</th>
+              <th>Runs (OK%)</th>
+              <th>Deliv / Rev</th>
+              <th>Landed</th>
+              <th>Avg Sec</th>
+              <th>Tok / Run</th>
+              <th>Est. $/Run</th>
+              <th>Est. $/Task</th>
+              <th>Total Est. $</th>
+            </tr>
+          </thead>
+          <tbody>
+            <%= for row <- @model_costs do %>
+              <tr>
+                <td><strong><%= row.model %></strong></td>
+                <td class="muted"><%= row.provider %></td>
+                <td><%= row.runs %> (<%= row.success_rate_pct %>%)</td>
+                <td class="muted"><%= row.delivery_runs %> / <%= row.review_runs %></td>
+                <td><strong><%= row.tasks_landed %></strong></td>
+                <td class="muted"><%= row.avg_duration_sec %>s</td>
+                <td class="muted"><%= row.tokens_per_run %></td>
+                <td>$<%= :io_lib.format("~.3f", [row.cost_per_run_usd]) %></td>
+                <td><strong><%= if row.cost_per_landed_task_usd, do: "$#{:io_lib.format("~.3f", [row.cost_per_landed_task_usd])}", else: "-" %></strong></td>
+                <td class="muted">$<%= :io_lib.format("~.2f", [row.total_cost_usd]) %></td>
+              </tr>
+            <% end %>
+          </tbody>
+        </table>
+      <% end %>
+    </div>
+
+    <div class="card">
       <h2>Native Work Board &amp; Inbox Scorecards</h2>
       <table>
         <thead>
@@ -133,6 +173,7 @@ defmodule CrescendoMasterWeb.DashboardLive do
       quota: safe(fn -> QuotaProbe.status() end, %{pool_states: %{}, snapshots: %{}}),
       items: safe(fn -> Board.list_work_items(limit: 50) end, []),
       cycles: safe(fn -> Board.list_cycles(limit: 8) end, []),
+      model_costs: safe(fn -> Board.model_cost_breakdown(hours: 24) end, []),
       gain: PolicyState.gain_status(state_root),
       frontier: PolicyState.frontier_status(state_root)
     )

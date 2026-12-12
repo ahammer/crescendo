@@ -410,6 +410,7 @@ defmodule CrescendoMaster.Board do
       work_item_states: state_counts,
       runs_total: length(runs),
       by_provider: by_provider,
+      by_model: model_cost_breakdown(hours: hours),
       reviews: %{
         total: length(reviews),
         approved: Enum.count(reviews, &(&1.verdict == "approve")),
@@ -419,6 +420,70 @@ defmodule CrescendoMaster.Board do
       },
       os_matrix: by_os
     }
+  end
+
+  @doc """
+  Computes per-model cost, token efficiency, latency, and cost-per-landed-task metrics
+  across recent runs and completed work items.
+  """
+  @spec model_cost_breakdown(keyword()) :: [map()]
+  def model_cost_breakdown(opts \\ []) do
+    hours = Keyword.get(opts, :hours, 24)
+    since = DateTime.add(DateTime.utc_now(), -hours * 3600, :second)
+
+    runs = from(r in Run, where: r.started_at >= ^since) |> Repo.all()
+
+    landed_by_model =
+      from(w in WorkItem,
+        where: w.state == "done" and w.updated_at >= ^since and not is_nil(w.author_model),
+        group_by: [w.author_provider, w.author_model],
+        select: {{w.author_provider, w.author_model}, count(w.id)}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    runs
+    |> Enum.group_by(fn r -> {r.provider || "unknown", r.model || "unknown"} end)
+    |> Enum.map(fn {{prov, model}, list} ->
+      count = length(list)
+      ok = Enum.count(list, &(&1.status == "ok"))
+      delivery_list = Enum.filter(list, &(&1.role in ["delivery", "escalation"]))
+      review_count = Enum.count(list, &(&1.role == "reviewer"))
+      tokens = Enum.sum(Enum.map(list, &(&1.input_tokens + &1.output_tokens)))
+      total_cost_micro = Enum.sum(Enum.map(list, & &1.estimated_cost_usd_micro))
+      delivery_cost_micro = Enum.sum(Enum.map(delivery_list, & &1.estimated_cost_usd_micro))
+      tasks_landed = Map.get(landed_by_model, {prov, model}, 0)
+
+      durations =
+        for r <- list, r.started_at != nil and r.finished_at != nil do
+          max(DateTime.diff(r.finished_at, r.started_at, :second), 0)
+        end
+
+      avg_duration_sec =
+        if durations == [], do: 0.0, else: Float.round(Enum.sum(durations) / length(durations), 1)
+
+      total_cost_usd = Float.round(total_cost_micro / 1_000_000, 4)
+      delivery_cost_usd = Float.round(delivery_cost_micro / 1_000_000, 4)
+
+      %{
+        provider: prov,
+        model: model,
+        runs: count,
+        ok_runs: ok,
+        success_rate_pct: Float.round(ok * 100.0 / max(count, 1), 1),
+        delivery_runs: length(delivery_list),
+        review_runs: review_count,
+        tasks_landed: tasks_landed,
+        avg_duration_sec: avg_duration_sec,
+        tokens: tokens,
+        tokens_per_run: div(tokens, max(count, 1)),
+        total_cost_usd: total_cost_usd,
+        cost_per_run_usd: Float.round(total_cost_micro / max(count, 1) / 1_000_000, 4),
+        delivery_cost_usd: delivery_cost_usd,
+        cost_per_landed_task_usd: if(tasks_landed > 0, do: Float.round(delivery_cost_micro / tasks_landed / 1_000_000, 4), else: nil)
+      }
+    end)
+    |> Enum.sort_by(&{-&1.tasks_landed, -&1.runs, &1.model})
   end
 
   # --- Helpers ---

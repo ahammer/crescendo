@@ -123,6 +123,7 @@ defmodule CrescendoCore.Runtime.Providers.Codex do
        %{slug: "gpt-6-luna", display_name: "GPT-6 Luna", provider: :codex, pool_id: "codex", family: :openai},
        %{slug: "gpt-6.1-terra", display_name: "GPT-6.1 Terra", provider: :codex, pool_id: "codex", family: :openai},
        %{slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol", provider: :codex, pool_id: "codex", family: :openai},
+       %{slug: "gpt-6.3-astra", display_name: "GPT-6.3 Astra", provider: :codex, pool_id: "codex", family: :openai},
        %{slug: "gpt-6-astra", display_name: "GPT-6 Astra", provider: :codex, pool_id: "codex", family: :openai}
      ]}
   end

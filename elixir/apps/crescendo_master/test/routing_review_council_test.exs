@@ -5,59 +5,86 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.{Project, Review, VerificationMatrix, VerificationResult, WorkItem}
 
-  test "Resolver protects $20 Claude and Codex plans from delivery spillover" do
+  test "Resolver protects $20 Claude plan, enables $100 Codex gpt-6.3-astra delivery, and weights delivery toward Codex" do
     refute Catalog.role_allowed?("claude", :delivery)
     refute Catalog.role_allowed?("claude", :delivery_spillover)
-    refute Catalog.role_allowed?("codex", :delivery)
-    refute Catalog.role_allowed?("codex", :delivery_spillover)
+    assert Catalog.role_allowed?("codex", :delivery)
+    assert Catalog.role_allowed?("codex", :delivery_spillover)
     assert Catalog.role_allowed?("agy:3p", :delivery_spillover)
 
-    # Normal delivery uses agy:gemini
-    assert {:ok, route} = Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1")
-    assert route.pool_id == "agy:gemini"
-    assert route.provider == :agy
+    # Frontier research (Report Card) weights to Codex gpt-6.3-astra xhigh when healthy
+    assert {:ok, rc_route} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "normal"}, :research, {"metalrain", :report_card},
+               frontier_enabled: true
+             )
 
-    # When agy:gemini hits soft_limit, delivery spills to agy:3p — NEVER claude/codex direct
+    assert rc_route.pool_id == "codex"
+    assert rc_route.model == "gpt-6.3-astra"
+    assert rc_route.effort == "xhigh"
+
+    # Weighted delivery splits deterministically ~65/35 toward Codex (gpt-6.3-astra) vs AGY Gemini
+    picks =
+      for i <- 1..100 do
+        {:ok, r} = Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-#{i}", frontier_enabled: false)
+        {r.pool_id, r.model}
+      end
+
+    codex_count = Enum.count(picks, fn {p, m} -> p == "codex" and m == "gpt-6.3-astra" end)
+    gemini_count = Enum.count(picks, fn {p, m} -> p == "agy:gemini" and m == "gemini-4-carbon-medium" end)
+    assert codex_count + gemini_count == 100
+    assert codex_count > gemini_count
+    assert gemini_count > 15
+
+    # When both primary delivery pools hit soft_limit, delivery spills to agy:3p — NEVER $20 claude
     assert {:ok, spilled} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
-               pool_states: %{"agy:gemini" => :soft_limit, "agy:3p" => :ok, "claude" => :ok, "codex" => :ok}
+               pool_states: %{"codex" => :soft_limit, "agy:gemini" => :soft_limit, "agy:3p" => :ok, "claude" => :ok}
              )
 
     assert spilled.pool_id == "agy:3p"
     assert spilled.spillover_reason != nil
 
-    # When both AGY pools are paused, delivery waits rather than spending $20 claude/codex
+    # When codex and both AGY pools are paused, delivery waits rather than spending $20 claude
     assert {:wait, _} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
-               pool_states: %{"agy:gemini" => :paused, "agy:3p" => :paused, "claude" => :ok, "codex" => :ok}
+               pool_states: %{"codex" => :paused, "agy:gemini" => :paused, "agy:3p" => :paused, "claude" => :ok}
              )
   end
 
-  test "Resolver enables Neon/Sol/Opus tier_2 floor and tier_3 Frontier by default, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
-    # Standard work defaults to tier_2 (Neon / Opus / Sol mix) when Frontier is enabled
-    assert {:ok, std_delivery} =
-             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8")
+  test "Resolver enables Frontier tiers on Astra 6.3 / Neon / Opus, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
+    # Standard work defaults to tier_2 when Frontier is enabled (pinned pools check exact tier_2 models)
+    assert {:ok, std_gemini_delivery} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "agy:gemini")
 
-    assert std_delivery.tier == 2
-    assert std_delivery.model == "gemini-4-neon-high"
+    assert std_gemini_delivery.tier == 2
+    assert std_gemini_delivery.model == "gemini-4-neon-high"
 
-    assert {:ok, std_opus_review} =
+    assert {:ok, std_codex_delivery} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "codex")
+
+    assert std_codex_delivery.tier == 2
+    assert std_codex_delivery.model == "gpt-6.3-astra"
+    assert std_codex_delivery.effort == "high"
+
+    # Cross-family code review for Gemini PR weights to Codex gpt-6.3-astra (high)
+    assert {:ok, std_astra_review} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
                previous_family: :gemini,
                exclude_families: [:gemini]
              )
 
-    assert std_opus_review.tier == 2
-    assert std_opus_review.model == "claude-opus-5-5-medium"
+    assert std_astra_review.tier == 2
+    assert std_astra_review.model == "gpt-6.3-astra"
 
-    assert {:ok, std_sol_review} =
+    # When Codex is excluded, review falls to Opus
+    assert {:ok, std_opus_review} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
-               previous_family: :claude,
-               exclude_families: [:gemini, :claude]
+               previous_family: :openai,
+               exclude_families: [:gemini, :openai]
              )
 
-    assert std_sol_review.tier == 2
-    assert std_sol_review.model == "gpt-6.2-sol"
+    assert std_opus_review.tier == 2
+    assert std_opus_review.model == "claude-opus-5-5-medium"
 
     assert {:ok, default_uncapped} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9")
@@ -71,11 +98,24 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert capped.tier == 2
     assert capped.cap_reason == "frontier_mode_off"
 
-    assert {:ok, legacy_std} =
-             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9", frontier_enabled: false)
+    assert {:ok, std_non_frontier_gemini} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",
+               frontier_enabled: false,
+               pinned_pool: "agy:gemini"
+             )
 
-    assert legacy_std.tier == 1
-    assert legacy_std.model == "gemini-4-carbon-medium"
+    assert std_non_frontier_gemini.tier == 1
+    assert std_non_frontier_gemini.model == "gemini-4-carbon-medium"
+
+    assert {:ok, std_non_frontier_codex} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",
+               frontier_enabled: false,
+               pinned_pool: "codex"
+             )
+
+    assert std_non_frontier_codex.tier == 1
+    assert std_non_frontier_codex.model == "gpt-6.3-astra"
+    assert std_non_frontier_codex.effort == "medium"
 
     assert {:ok, uncapped} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9", frontier_enabled: true)

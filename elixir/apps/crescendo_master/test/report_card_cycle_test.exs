@@ -321,4 +321,78 @@ defmodule CrescendoMaster.ReportCardCycleTest do
     assert ReportCardRunner.config(project).frontier_enabled == true
     assert CrescendoMaster.Routing.PolicyState.frontier_status(tmp).enabled == false
   end
+
+  test "Board.model_cost_breakdown computes cost per landed task and token efficiency per model" do
+    {:ok, proj} = Board.upsert_project(%{id: "costproj", name: "Cost Proj", repo_slug: "o/r"})
+
+    {:ok, item1} =
+      Board.create_work_item(%{
+        project_id: proj.id,
+        title: "Astra task 1",
+        state: "done",
+        author_provider: "codex",
+        author_model: "gpt-6.3-astra"
+      })
+
+    {:ok, item2} =
+      Board.create_work_item(%{
+        project_id: proj.id,
+        title: "Carbon task 1",
+        state: "done",
+        author_provider: "agy",
+        author_model: "gemini-4-carbon-medium"
+      })
+
+    {:ok, r1} =
+      Board.create_run(%{
+        work_item_id: item1.id,
+        project_id: proj.id,
+        node_id: "linux-main",
+        node_os: "linux",
+        role: "delivery",
+        provider: "codex",
+        pool_id: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium"
+      })
+
+    {:ok, _} =
+      Board.finish_run(r1, %{
+        status: "ok",
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        estimated_cost_usd_micro: 450_000
+      })
+
+    {:ok, r2} =
+      Board.create_run(%{
+        work_item_id: item2.id,
+        project_id: proj.id,
+        node_id: "linux-main",
+        node_os: "linux",
+        role: "delivery",
+        provider: "agy",
+        pool_id: "agy:gemini",
+        model: "gemini-4-carbon-medium",
+        effort: "medium"
+      })
+
+    {:ok, _} =
+      Board.finish_run(r2, %{
+        status: "ok",
+        input_tokens: 200_000,
+        output_tokens: 20_000,
+        estimated_cost_usd_micro: 1_200_000
+      })
+
+    rows = Board.model_cost_breakdown(hours: 24)
+    astra = Enum.find(rows, &(&1.model == "gpt-6.3-astra"))
+    carbon = Enum.find(rows, &(&1.model == "gemini-4-carbon-medium"))
+
+    assert astra.tasks_landed == 1
+    assert astra.cost_per_landed_task_usd == 0.45
+    assert astra.tokens_per_run == 110_000
+    assert carbon.tasks_landed == 1
+    assert carbon.cost_per_landed_task_usd == 1.2
+  end
 end
