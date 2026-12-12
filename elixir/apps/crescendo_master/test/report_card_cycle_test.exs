@@ -318,5 +318,7 @@ defmodule CrescendoMaster.ReportCardCycleTest do
     assert pid1 != pid2
     assert env1["CRESCENDO_SLOT"] == "report_card"
     assert env1["CARGO_TARGET_DIR"] == "/tmp/target/slot-report_card"
+    assert ReportCardRunner.config(project).frontier_enabled == true
+    assert CrescendoMaster.Routing.PolicyState.frontier_status(tmp).enabled == false
   end
 end

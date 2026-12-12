@@ -94,11 +94,11 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert retry.role == :escalation
   end
 
-  test "PolicyState enables FrontierMode by default and persists gain and FrontierMode atomically" do
+  test "PolicyState disables work FrontierMode by default and persists gain and FrontierMode atomically" do
     tmp = Path.join(System.tmp_dir!(), "crescendo_pol_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(tmp) end)
 
-    assert %{enabled: true, expires_at: nil, error: nil} = PolicyState.frontier_status(tmp)
+    assert %{enabled: false, expires_at: nil, error: nil} = PolicyState.frontier_status(tmp)
 
     assert {:ok, %{gain: 1.5}} = PolicyState.set_gain(tmp, 1.5)
     assert PolicyState.gain_status(tmp).gain == 1.5

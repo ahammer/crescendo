@@ -2,9 +2,9 @@ defmodule CrescendoMaster.Routing.PolicyState do
   @moduledoc """
   Atomic operator-owned policy files persisted under `state_root`:
   - `intelligence-policy.json`: global `gain` (`0.0..2.0`) and revision.
-  - `frontier-mode.json`: unified provider-agnostic Frontier/Boost permission
-    gating `tier_3` models (Gemini 4 Neon XHigh, Claude Opus 5.5 High, GPT-6 Astra).
-    Enabled by default unless explicitly disabled or expired.
+  - `frontier-mode.json`: unified provider-agnostic Frontier/Boost permission for work execution
+    gating `tier_3` models (Gemini 4 Neon XHigh, Claude Opus 5.5 High, GPT-6 Astra) and Tier-2 floors.
+    Disabled by default for work execution (Report Card cycles keep Frontier enabled independently).
   """
 
   @doc "Reads the current global gain policy."
@@ -44,11 +44,11 @@ defmodule CrescendoMaster.Routing.PolicyState do
 
   def set_gain(_state_root, _gain), do: {:error, "gain must be a number between 0.0 and 2.0"}
 
-  @doc "Reads the unified Frontier/Boost permission (enabled by default unless disabled or expired)."
+  @doc "Reads the unified Frontier/Boost permission for work execution (disabled by default unless enabled)."
   @spec frontier_status(Path.t(), DateTime.t()) :: map()
   def frontier_status(state_root, now \\ DateTime.utc_now()) when is_binary(state_root) do
     file = Path.join(state_root, "frontier-mode.json")
-    default = %{enabled: true, expires_at: nil, error: nil}
+    default = %{enabled: false, expires_at: nil, error: nil}
 
     case File.read(file) do
       {:error, :enoent} ->

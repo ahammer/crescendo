@@ -99,6 +99,7 @@ defmodule CrescendoMaster.ReportCardRunner do
 
     %{
       enabled: raw["enabled"] == true,
+      frontier_enabled: Map.get(raw, "frontier_enabled", true) == true,
       batch_size: clamp_int(raw["batch_size"], 9, 1, 30),
       max_cycle_hours: parse_positive_float(raw["max_cycle_hours"], 4.0),
       max_attempts: clamp_int(raw["max_attempts"], 3, 1, 10),
@@ -510,21 +511,30 @@ defmodule CrescendoMaster.ReportCardRunner do
         cfg
       )
 
-    agent_runner = Keyword.get(opts, :agent_runner, &default_agent_runner/4)
-    agent_runner.(project, workspace, prompt, state_root)
+    case Keyword.get(opts, :agent_runner) do
+      runner when is_function(runner, 4) ->
+        runner.(project, workspace, prompt, state_root)
+
+      nil ->
+        default_agent_runner(project, workspace, prompt, state_root, cfg)
+    end
   end
 
-  defp default_agent_runner(project, workspace, prompt, state_root) do
+  defp default_agent_runner(project, workspace, prompt, state_root, cfg) do
     quota_status = safe_quota_status()
     gain = PolicyState.gain_status(state_root).gain
-    frontier? = PolicyState.frontier_status(state_root).enabled
-    profile = %{"complexity" => "complex", "risk" => "normal"}
+    frontier? = cfg.frontier_enabled
+    profile = if frontier?, do: %{"complexity" => "exceptional", "risk" => "normal"}, else: %{"complexity" => "complex", "risk" => "normal"}
 
     with {:ok, route} <-
            Resolver.resolve(profile, :research, {project.id, :report_card},
              gain: gain,
              frontier_enabled: frontier?,
              pool_states: quota_status.pool_states
+           ),
+         :ok <-
+           Logger.info(
+             "Running Report Card planner for #{project.id} on #{route.provider}/#{route.model} (tier=#{route.tier}, frontier=#{frontier?})"
            ),
          {:ok, mod} <- Provider.module_for(route.provider),
          {:ok, session} <- mod.start_session(workspace, model: route.model, effort: route.effort, mode: :read_only) do
