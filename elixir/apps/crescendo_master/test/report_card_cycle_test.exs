@@ -227,4 +227,36 @@ defmodule CrescendoMaster.ReportCardCycleTest do
     assert Enum.map(cooldown, & &1.key) == [item2.key]
     assert {:ready_for_new_cycle, nil} = ReportCardRunner.evaluate_cycle_health(project)
   end
+
+  test "GitHubPR.merge_pr serializes per repo and retries transient base-branch races" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_gh_merge_test_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf(tmp) end)
+
+    counter = Path.join(tmp, "count")
+    fake_gh = Path.join(tmp, "gh")
+
+    File.write!(fake_gh, """
+    #!/usr/bin/env bash
+    n=$(cat "#{counter}" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "#{counter}"
+    if [ "$n" -eq 1 ]; then
+      echo "GraphQL: Base branch was modified. Review and try the merge again." >&2
+      exit 1
+    fi
+    exit 0
+    """)
+
+    File.chmod!(fake_gh, 0o755)
+
+    assert :ok =
+             CrescendoMaster.GitHubPR.merge_pr("ahammer/metalrain", 1234,
+               gh_command: fake_gh,
+               merge_retries: 2,
+               merge_retry_delay_ms: 10
+             )
+
+    assert String.trim(File.read!(counter)) == "2"
+  end
 end

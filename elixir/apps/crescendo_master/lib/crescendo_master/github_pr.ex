@@ -128,7 +128,7 @@ defmodule CrescendoMaster.GitHubPR do
     retries = Keyword.get(opts, :merge_retries, 3)
     retry_delay_ms = Keyword.get(opts, :merge_retry_delay_ms, 2_000)
 
-    :global.trans({__MODULE__, :merge, repo_slug}, fn ->
+    :global.trans({{__MODULE__, :merge, repo_slug}, self()}, fn ->
       do_merge_pr(gh, args, retries, retry_delay_ms)
     end)
   end
