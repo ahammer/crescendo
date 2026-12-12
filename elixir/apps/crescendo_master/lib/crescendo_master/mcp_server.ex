@@ -197,7 +197,7 @@ defmodule CrescendoMaster.MCPServer do
       tool("crescendo_gain_set", "Set global intelligence gain (0..2).", false, %{"gain" => %{"type" => "number"}}, ["gain"]),
       tool(
         "crescendo_frontier_mode_get",
-        "Read work-execution Frontier/Boost permission (disabled by default; Report Cards keep Frontier enabled independently).",
+        "Read work-execution Frontier/Boost permission (disabled by default; Report Cards and code reviews keep Frontier enabled independently).",
         true,
         %{},
         []

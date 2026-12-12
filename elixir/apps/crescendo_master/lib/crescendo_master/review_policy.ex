@@ -20,6 +20,7 @@ defmodule CrescendoMaster.ReviewPolicy do
   @doc "Selects ordered distinct-family reviewer routes for a work item."
   @spec plan_reviewers(WorkItem.t(), keyword()) :: {:ok, [Resolver.decision()]} | {:wait, String.t()}
   def plan_reviewers(%WorkItem{} = item, opts \\ []) do
+    opts = Keyword.put_new(opts, :frontier_enabled, true)
     count = required_reviewers(item)
     author_family = Catalog.family_of(item.author_model, item.author_provider)
     profile = %{"complexity" => item.complexity || "standard", "risk" => item.risk || "normal"}

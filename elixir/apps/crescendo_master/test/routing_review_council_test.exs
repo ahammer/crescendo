@@ -129,6 +129,12 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
 
     assert {:ok, [rev1]} = ReviewPolicy.plan_reviewers(normal_item)
     assert rev1.family != :gemini
+    assert rev1.tier >= 2
+
+    # Even routine items keep Frontier (tier >= 2) for code reviews
+    routine_item = %{normal_item | complexity: "routine"}
+    assert {:ok, [routine_rev]} = ReviewPolicy.plan_reviewers(routine_item)
+    assert routine_rev.tier >= 2
 
     matrix_with_offline = %VerificationMatrix{
       pr_head_sha: "sha1",

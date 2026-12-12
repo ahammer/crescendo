@@ -741,7 +741,7 @@ defmodule CrescendoMaster.Orchestrator do
       opts
       |> Keyword.put_new(:pool_states, quota_status.pool_states)
       |> Keyword.put_new(:gain, PolicyState.gain_status(state_root).gain)
-      |> Keyword.put_new(:frontier_enabled, PolicyState.frontier_status(state_root).enabled)
+      |> Keyword.put_new(:frontier_enabled, true)
 
     existing_reviews = Board.list_reviews_for_sha(item.id, sha)
 

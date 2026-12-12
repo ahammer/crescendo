@@ -31,7 +31,7 @@ defmodule CrescendoMasterWeb.DashboardLive do
         <span class={"badge " <> if(@frontier.enabled, do: "ok", else: "warn")}>
           Work Frontier: <%= if(@frontier.enabled, do: "ON", else: "OFF") %>
         </span>
-        <span class="badge ok">RC Frontier: ON</span>
+        <span class="badge ok">RC &amp; Review Frontier: ON</span>
         <span class={"badge " <> if(@governor[:draining], do: "warn", else: "ok")}>
           <%= if(@governor[:draining], do: "DRAINING", else: "ACTIVE") %>
         </span>
