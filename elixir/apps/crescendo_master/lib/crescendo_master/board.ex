@@ -309,6 +309,36 @@ defmodule CrescendoMaster.Board do
     %Review{} |> Review.changeset(normalize_keys(attrs)) |> Repo.insert()
   end
 
+  @doc "Lists all recorded reviews for a work item and exact PR head SHA in chronological order."
+  @spec list_reviews_for_sha(integer(), String.t()) :: [Review.t()]
+  def list_reviews_for_sha(work_item_id, pr_head_sha) when is_integer(work_item_id) and is_binary(pr_head_sha) do
+    from(r in Review,
+      where: r.work_item_id == ^work_item_id and r.pr_head_sha == ^pr_head_sha,
+      order_by: [asc: r.id]
+    )
+    |> Repo.all()
+  end
+
+  @doc "Returns the latest passed VerificationMatrix (with results preloaded) for an exact PR head SHA, or nil."
+  @spec latest_passed_matrix_for_sha(integer(), String.t()) :: VerificationMatrix.t() | nil
+  def latest_passed_matrix_for_sha(work_item_id, pr_head_sha)
+      when is_integer(work_item_id) and is_binary(pr_head_sha) do
+    from(m in VerificationMatrix,
+      where: m.work_item_id == ^work_item_id and m.pr_head_sha == ^pr_head_sha and m.status == "passed",
+      order_by: [desc: m.id],
+      limit: 1,
+      preload: [:results]
+    )
+    |> Repo.one()
+    |> case do
+      %VerificationMatrix{results: results} = m when is_list(results) ->
+        if Enum.any?(results, &(&1.status in ["failed", "error"])), do: nil, else: m
+
+      _ ->
+        nil
+    end
+  end
+
   @doc "Persists a QuotaSnapshot row for historical pacing & observability."
   @spec record_quota_snapshot(CrescendoCore.Quota.PoolSnapshot.t()) :: {:ok, QuotaSnapshot.t()} | {:error, Ecto.Changeset.t()}
   def record_quota_snapshot(%CrescendoCore.Quota.PoolSnapshot{} = snap) do

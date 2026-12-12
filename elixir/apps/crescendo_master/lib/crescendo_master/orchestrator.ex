@@ -733,7 +733,7 @@ defmodule CrescendoMaster.Orchestrator do
   def verify_and_review(%WorkItem{} = item, opts \\ []) do
     project = Board.get_project(item.project_id)
     sha = item.pr_head_sha || "HEAD"
-    {:ok, matrix_res} = run_project_matrix(project, item, sha, opts)
+    {:ok, matrix_res} = maybe_reuse_or_run_matrix(project, item, sha, opts)
     quota_status = safe_quota_status(Keyword.get(opts, :quota_probe, QuotaProbe))
     state_root = Keyword.get(opts, :state_root, Application.get_env(:crescendo_master, :state_root, System.tmp_dir!()))
 
@@ -743,17 +743,53 @@ defmodule CrescendoMaster.Orchestrator do
       |> Keyword.put_new(:gain, PolicyState.gain_status(state_root).gain)
       |> Keyword.put_new(:frontier_enabled, PolicyState.frontier_status(state_root).enabled)
 
+    existing_reviews = Board.list_reviews_for_sha(item.id, sha)
+
     case ReviewPolicy.plan_reviewers(item, review_opts) do
       {:ok, reviewer_routes} ->
-        diff_text = fetch_diff_for_review(project, item)
-        runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
-        reviews = execute_reviews(reviewer_routes, item, sha, matrix_res, runner, review_opts)
-        apply_merge_gate(project, item, reviews, matrix_res, review_opts)
+        pending_routes = filter_unapproved_routes(reviewer_routes, existing_reviews)
+
+        new_reviews =
+          if pending_routes == [] do
+            []
+          else
+            diff_text = fetch_diff_for_review(project, item)
+            runner = Keyword.get(opts, :review_runner, default_review_runner(diff_text, opts))
+            execute_reviews(pending_routes, item, sha, matrix_res, runner, review_opts)
+          end
+
+        apply_merge_gate(project, item, existing_reviews ++ new_reviews, matrix_res, review_opts)
 
       {:wait, reason} ->
         _ = Board.append_workpad(item, "Verification/review deferred (all reviewer pools waiting): #{reason}")
-        {:ok, %{decision: :held, reason: reason, matrix: matrix_res, reviews: []}}
+        {:ok, %{decision: :held, reason: reason, matrix: matrix_res, reviews: existing_reviews}}
     end
+  end
+
+  defp maybe_reuse_or_run_matrix(project, item, sha, opts) do
+    cached =
+      if sha != "HEAD" and not Keyword.get(opts, :force_verify, false) do
+        Board.latest_passed_matrix_for_sha(item.id, sha)
+      end
+
+    case cached do
+      %CrescendoMaster.Schema.VerificationMatrix{} = matrix ->
+        {:ok, %{matrix: matrix, status: matrix.status, pr_head_sha: sha, results: matrix.results}}
+
+      nil ->
+        run_project_matrix(project, item, sha, opts)
+    end
+  end
+
+  defp filter_unapproved_routes(routes, existing_reviews) do
+    latest_by_pair =
+      Enum.reduce(existing_reviews, %{}, fn r, acc ->
+        Map.put(acc, {r.provider, r.family}, r.verdict)
+      end)
+
+    Enum.reject(routes, fn route ->
+      Map.get(latest_by_pair, {Atom.to_string(route.provider), Atom.to_string(route.family)}) == "approve"
+    end)
   end
 
   defp run_project_matrix(project, item, sha, opts) do

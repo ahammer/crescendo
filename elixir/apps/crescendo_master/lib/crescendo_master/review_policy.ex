@@ -64,6 +64,7 @@ defmodule CrescendoMaster.ReviewPolicy do
     author_family = Atom.to_string(author_family_atom)
     pool_states = Keyword.get(opts, :pool_states)
     distinct_available? = distinct_reviewer_available?(author_family_atom, pool_states)
+    effective_required = effective_required_reviewers(required, pool_states)
     approvals = Enum.filter(matching_reviews, &(&1.verdict == "approve"))
     has_distinct_approval? = Enum.any?(approvals, &(&1.family != author_family))
 
@@ -76,8 +77,8 @@ defmodule CrescendoMaster.ReviewPolicy do
       not project.autopilot_merge ->
         {:hold, "project autopilot_merge is disabled; awaiting operator merge"}
 
-      length(approvals) < required ->
-        {:hold, "awaiting #{required - length(approvals)} more review(s) on #{sha}"}
+      length(approvals) < effective_required ->
+        {:hold, "awaiting #{effective_required - length(approvals)} more review(s) on #{sha}"}
 
       distinct_available? and not has_distinct_approval? ->
         {:hold, "awaiting at least one distinct-family approval (author family: #{author_family})"}
@@ -85,12 +86,34 @@ defmodule CrescendoMaster.ReviewPolicy do
       true ->
         {:allow_merge,
          %{
-           required_reviews: required,
+           required_reviews: effective_required,
            approvals: length(approvals),
            same_family_fallback: not has_distinct_approval?,
+           degraded_review_quorum: effective_required < required,
            skipped_platforms: skipped_platforms(matrix)
          }}
     end
+  end
+
+  defp effective_required_reviewers(required, nil), do: required
+
+  defp effective_required_reviewers(required, pool_states) when is_map(pool_states) do
+    available_families =
+      Catalog.pools_for_role(:reviewer)
+      |> Enum.reduce(MapSet.new(), fn pool_id, acc ->
+        case Catalog.route_for(2, pool_id) do
+          {:ok, spec} ->
+            if Map.get(pool_states, pool_id, :ok) in [:ok, :soft_limit],
+              do: MapSet.put(acc, spec.family),
+              else: acc
+
+          _ ->
+            acc
+        end
+      end)
+      |> MapSet.size()
+
+    if available_families > 0, do: min(required, available_families), else: required
   end
 
   defp distinct_reviewer_available?(_author_family, nil), do: true

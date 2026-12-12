@@ -173,6 +173,23 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert {:allow_merge, %{approvals: 1, same_family_fallback: true}} =
              ReviewPolicy.evaluate_merge_gate(project, normal_item, [gemini_approve], matrix_with_offline, pool_states: all_others_paused)
 
+    # Complex / high-risk items (normally 2 reviews) degrade quorum to 1 when only 1 family is available,
+    # while still enforcing 2 reviews whenever 2+ families are healthy.
+    complex_item = %{normal_item | complexity: "complex"}
+
+    assert {:allow_merge, %{approvals: 1, required_reviews: 1, degraded_review_quorum: true, same_family_fallback: true}} =
+             ReviewPolicy.evaluate_merge_gate(project, complex_item, [gemini_approve], matrix_with_offline, pool_states: all_others_paused)
+
+    two_families_active = %{"agy:gemini" => :ok, "codex" => :ok, "agy:3p" => :paused, "claude" => :paused}
+
+    assert {:hold, "awaiting 1 more review(s) on sha1"} =
+             ReviewPolicy.evaluate_merge_gate(project, complex_item, [codex_approve], matrix_with_offline, pool_states: two_families_active)
+
+    assert {:allow_merge, %{approvals: 2, required_reviews: 2, degraded_review_quorum: false}} =
+             ReviewPolicy.evaluate_merge_gate(project, complex_item, [codex_approve, gemini_approve], matrix_with_offline,
+               pool_states: two_families_active
+             )
+
     # Escalation also allows agy:gemini fallback when other pools are paused
     assert Catalog.role_allowed?("agy:gemini", :escalation)
   end
