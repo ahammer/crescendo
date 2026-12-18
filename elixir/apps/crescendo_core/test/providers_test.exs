@@ -55,6 +55,51 @@ defmodule CrescendoCore.Runtime.ProvidersTest do
     assert_received {:ev, :turn_completed}
   end
 
+  test "Agy passes --settings and omits --effort for Orchestrator models", %{tmp: tmp} do
+    args_file = Path.join(tmp, "agy_args.txt")
+
+    fake_agy =
+      write_fake_cli(tmp, "fake-agy-orch", """
+      if [ "${1:-}" = "models" ]; then
+        echo "gemini-pro-orchestrator-neon   Orchestrator (Neon)"
+        echo "gemini-helium-high             Gemini Helium (High)"
+        exit 0
+      fi
+      printf '%s\\n' "$@" > "#{args_file}"
+      echo '{"event":"init","conversation_id":"conv-orch-1","init":{"model":"gemini-pro-orchestrator-neon"}}'
+      echo '{"event":"result","result":{"conversation_id":"conv-orch-1","status":"SUCCESS","response":"done","usage":{"input_tokens":500,"output_tokens":100,"total_tokens":600}}}'
+      """)
+
+    assert {:ok, models} = Agy.list_models(command: fake_agy)
+    assert Enum.any?(models, &(&1.slug == "gemini-pro-orchestrator-neon" and &1.pool_id == "agy:gemini" and &1.family == :gemini))
+    assert Enum.any?(models, &(&1.slug == "gemini-helium-high" and &1.pool_id == "agy:gemini" and &1.family == :gemini))
+
+    settings = %{"orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-high"}}
+
+    assert {:ok, session} =
+             Agy.start_session(tmp,
+               command: fake_agy,
+               model: "gemini-pro-orchestrator-neon",
+               effort: "high",
+               settings_json: settings,
+               mode: :auto
+             )
+
+    assert {:ok, result, _updated} = Agy.run_turn(session, "implement feature")
+    assert result.status == :ok
+    assert result.observed_model == "gemini-pro-orchestrator-neon"
+    assert result.cost_usd_micro > 0
+
+    argv = args_file |> File.read!() |> String.split("\n", trim: true)
+    assert "--model" in argv
+    assert "gemini-pro-orchestrator-neon" in argv
+    refute "--effort" in argv
+
+    settings_idx = Enum.find_index(argv, &(&1 == "--settings"))
+    assert is_integer(settings_idx)
+    assert Jason.decode!(Enum.at(argv, settings_idx + 1)) == settings
+  end
+
   test "Claude streams assistant blocks, cost, and rate-limit detection", %{tmp: tmp} do
     fake_claude =
       write_fake_cli(tmp, "fake-claude", """

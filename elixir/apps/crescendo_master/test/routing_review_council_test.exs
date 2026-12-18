@@ -30,7 +30,7 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
       end
 
     codex_count = Enum.count(picks, fn {p, m} -> p == "codex" and m == "gpt-6.3-astra" end)
-    gemini_count = Enum.count(picks, fn {p, m} -> p == "agy:gemini" and m == "gemini-4-carbon-medium" end)
+    gemini_count = Enum.count(picks, fn {p, m} -> p == "agy:gemini" and m == "gemini-pro-orchestrator-neon" end)
     assert codex_count + gemini_count == 100
     assert codex_count > gemini_count
     assert gemini_count > 15
@@ -52,12 +52,30 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
   end
 
   test "Resolver enables Frontier tiers on Astra 6.3 / Neon / Opus, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
+    # Routine non-Frontier stays on standalone Gemini Helium Medium
+    assert {:ok, routine_gemini_delivery} =
+             Resolver.resolve(%{"complexity" => "routine", "risk" => "low"}, :delivery, "CR-7",
+               frontier_enabled: false,
+               pinned_pool: "agy:gemini"
+             )
+
+    assert routine_gemini_delivery.tier == 0
+    assert routine_gemini_delivery.model == "gemini-helium-medium"
+    assert routine_gemini_delivery.settings_json == nil
+
     # Standard work defaults to tier_2 when Frontier is enabled (pinned pools check exact tier_2 models)
     assert {:ok, std_gemini_delivery} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "agy:gemini")
 
     assert std_gemini_delivery.tier == 2
-    assert std_gemini_delivery.model == "gemini-4-neon-high"
+    assert std_gemini_delivery.model == "gemini-pro-orchestrator-neon"
+
+    assert std_gemini_delivery.settings_json == %{
+             "orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-high"}
+           }
+
+    assert Catalog.family_of(std_gemini_delivery.model, :agy) == :gemini
+    assert Catalog.family_of(routine_gemini_delivery.model, :agy) == :gemini
 
     assert {:ok, std_codex_delivery} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "codex")
@@ -105,7 +123,24 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
              )
 
     assert std_non_frontier_gemini.tier == 1
-    assert std_non_frontier_gemini.model == "gemini-4-carbon-medium"
+    assert std_non_frontier_gemini.model == "gemini-pro-orchestrator-neon"
+
+    assert std_non_frontier_gemini.settings_json == %{
+             "orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-medium"}
+           }
+
+    assert {:ok, max_frontier_gemini} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9",
+               frontier_enabled: true,
+               pinned_pool: "agy:gemini"
+             )
+
+    assert max_frontier_gemini.tier == 3
+    assert max_frontier_gemini.model == "gemini-pro-orchestrator-neon"
+
+    assert max_frontier_gemini.settings_json == %{
+             "orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-xhigh"}
+           }
 
     assert {:ok, std_non_frontier_codex} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",

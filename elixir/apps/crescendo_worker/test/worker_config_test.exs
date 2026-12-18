@@ -50,4 +50,48 @@ defmodule CrescendoWorker.ConfigAndProbeTest do
     assert_received {:emitted, "task.ack", %{"lease_id" => "l1"}}
     assert_received {:emitted, "task.turn_result", %{"status" => "ok"}}
   end
+
+  test "Executor forwards settings_json and omits --effort for AGY Orchestrator tasks" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_wexec_agy_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    args_file = Path.join(tmp, "worker_agy_args.txt")
+    fake_agy = Path.join(tmp, "fake-agy")
+
+    File.write!(fake_agy, """
+    #!/usr/bin/env bash
+    set -euo pipefail
+    printf '%s\\n' "$@" > "#{args_file}"
+    echo '{"event":"init","conversation_id":"conv-w-1","init":{"model":"gemini-pro-orchestrator-neon"}}'
+    echo '{"event":"result","result":{"conversation_id":"conv-w-1","status":"SUCCESS","response":"ok","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}'
+    """)
+
+    File.chmod!(fake_agy, 0o755)
+
+    settings = %{"orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-medium"}}
+
+    task = %{
+      "kind" => "agent",
+      "lease_id" => "l-orch",
+      "work_item" => "CR-99",
+      "provider" => "agy",
+      "model" => "gemini-pro-orchestrator-neon",
+      "effort" => "medium",
+      "settings_json" => settings,
+      "mode" => "auto",
+      "prompt" => "hello"
+    }
+
+    emit = fn _type, _payload -> :ok end
+
+    assert {:ok, %{"status" => "ok", "observed_model" => "gemini-pro-orchestrator-neon"}} =
+             Executor.run_task(task, tmp, emit, providers: %{"agy" => %{"command" => fake_agy}})
+
+    argv = args_file |> File.read!() |> String.split("\n", trim: true)
+    refute "--effort" in argv
+    idx = Enum.find_index(argv, &(&1 == "--settings"))
+    assert is_integer(idx)
+    assert Jason.decode!(Enum.at(argv, idx + 1)) == settings
+  end
 end

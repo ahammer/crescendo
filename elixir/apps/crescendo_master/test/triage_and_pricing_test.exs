@@ -5,12 +5,18 @@ defmodule CrescendoMaster.TriageAndPricingTest do
   alias CrescendoMaster.{AutopilotRunner, Board, Triage}
 
   test "Pricing estimates API-equivalent micro-USD across Gemini, Claude, and Codex" do
-    cost_h =
-      Pricing.estimate_micro_usd("gemini-4-hydrogen-medium", %{input_tokens: 100_000, cache_read_tokens: 50_000, output_tokens: 10_000})
-
+    usage = %{input_tokens: 100_000, cache_read_tokens: 50_000, output_tokens: 10_000}
+    cost_h = Pricing.estimate_micro_usd("gemini-4-hydrogen-medium", usage)
+    cost_he = Pricing.estimate_micro_usd("gemini-helium-medium", usage)
+    cost_orch_c = Pricing.estimate_micro_usd("gemini-pro-orchestrator", usage)
+    cost_orch_n = Pricing.estimate_micro_usd("gemini-pro-orchestrator-neon", usage)
     cost_n = Pricing.estimate_micro_usd("gemini-4-neon-high", %{input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 10_000})
+
     assert cost_h > 0
-    assert cost_n > cost_h
+    assert cost_he > cost_h
+    assert cost_orch_c > cost_he
+    assert cost_orch_n > cost_orch_c
+    assert cost_n > cost_orch_n
   end
 
   test "Triage classifies routine item with single AGY call and escalates complex item to 3-model Council" do

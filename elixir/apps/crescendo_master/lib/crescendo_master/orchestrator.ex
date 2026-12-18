@@ -1094,6 +1094,7 @@ defmodule CrescendoMaster.Orchestrator do
       "provider" => Atom.to_string(route.provider),
       "model" => route.model,
       "effort" => route.effort,
+      "settings_json" => Map.get(route, :settings_json),
       "mode" => "auto",
       "prompt" => prompt
     }

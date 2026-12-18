@@ -4,8 +4,10 @@ defmodule CrescendoMaster.Routing.Catalog do
 
   - `codex` ($100 Pro Lite): primary weighted Frontier & delivery pool (`gpt-6.3-astra` medium/high/xhigh),
     Report Cards, reviews, council, escalation.
-  - `agy:gemini` ($200 primary): shared delivery (`gemini-4-hydrogen`/`carbon`), cross-family reviews,
-    triage, helpers, research fallback, matrix verify, council.
+  - `agy:gemini` ($200 primary): routine delivery & fast triage (`gemini-helium-medium`),
+    standard-to-Frontier Orchestrator (`gemini-pro-orchestrator-neon` pairing `gemini-4-neon-xhigh`
+    coordinator with tier-scaled `gemini-helium-{medium,high,xhigh}` worker), cross-family reviews,
+    helpers, research fallback, matrix verify, council.
   - `agy:3p` ($200 AGY Claude bucket): implementation spillover, reviews, council, escalation.
   - `claude` ($20 direct): STRICTLY RESERVED for reviews, council, and stuck-retry escalations —
     never burned on routine delivery or delivery spillover.
@@ -26,12 +28,15 @@ defmodule CrescendoMaster.Routing.Catalog do
           | :escalation
 
   @type route_spec :: %{
-          provider: atom(),
-          pool_id: String.t(),
-          model: String.t(),
-          effort: String.t(),
-          family: atom()
+          required(:provider) => atom(),
+          required(:pool_id) => String.t(),
+          required(:model) => String.t(),
+          required(:effort) => String.t(),
+          required(:family) => atom(),
+          optional(:settings_json) => map() | nil
         }
+
+  @orchestrator_planner "gemini-4-neon-xhigh"
 
   @pool_allowed_roles %{
     "agy:gemini" =>
@@ -68,25 +73,46 @@ defmodule CrescendoMaster.Routing.Catalog do
 
   @tiers %{
     0 => %{
-      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-hydrogen-medium", effort: "medium", family: :gemini},
+      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-helium-medium", effort: "medium", family: :gemini},
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-sonnet-5-5-low", effort: "low", family: :claude},
       "claude" => %{provider: :claude, pool_id: "claude", model: "claude-sonnet-5-5", effort: "low", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6-luna", effort: "medium", family: :openai}
     },
     1 => %{
-      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-carbon-medium", effort: "medium", family: :gemini},
+      "agy:gemini" => %{
+        provider: :agy,
+        pool_id: "agy:gemini",
+        model: "gemini-pro-orchestrator-neon",
+        effort: "medium",
+        family: :gemini,
+        settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-medium"}}
+      },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-sonnet-5-5-medium", effort: "medium", family: :claude},
       "claude" => %{provider: :claude, pool_id: "claude", model: "claude-sonnet-5-5", effort: "medium", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "medium", family: :openai}
     },
     2 => %{
-      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-neon-high", effort: "high", family: :gemini},
+      "agy:gemini" => %{
+        provider: :agy,
+        pool_id: "agy:gemini",
+        model: "gemini-pro-orchestrator-neon",
+        effort: "high",
+        family: :gemini,
+        settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-high"}}
+      },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-medium", effort: "medium", family: :claude},
       "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "medium", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "high", family: :openai}
     },
     3 => %{
-      "agy:gemini" => %{provider: :agy, pool_id: "agy:gemini", model: "gemini-4-neon-xhigh", effort: "xhigh", family: :gemini},
+      "agy:gemini" => %{
+        provider: :agy,
+        pool_id: "agy:gemini",
+        model: "gemini-pro-orchestrator-neon",
+        effort: "xhigh",
+        family: :gemini,
+        settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-xhigh"}}
+      },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-high", effort: "high", family: :claude},
       "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "high", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "xhigh", family: :openai}

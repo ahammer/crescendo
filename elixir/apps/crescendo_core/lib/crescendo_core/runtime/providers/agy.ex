@@ -3,8 +3,9 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   Antigravity (`agy`) CLI provider — Crescendo v2's primary $200 workhorse.
 
   Executes turns non-interactively via:
-    `agy --output-format stream-json --dangerously-skip-permissions --model <model> [--mode plan] [--json-schema <schema>] --print <prompt>`
+    `agy --output-format stream-json --dangerously-skip-permissions --model <model> [--mode plan] [--json-schema <schema>] [--settings <json>] --print <prompt>`
   and parses the real NDJSON stream (`init`, `step_update`, `result` including `structured_output`).
+  Omits standalone `--effort` for models with an effort suffix or Orchestrator slugs (configured via `--settings`).
   Probes both `agy:gemini` and `agy:3p` quota pools via `agy usage --json`.
   """
 
@@ -189,11 +190,15 @@ defmodule CrescendoCore.Runtime.Providers.Agy do
   defp maybe_effort_flag(args, _model, ""), do: args
 
   defp maybe_effort_flag(args, model, effort) do
-    if is_binary(model) and Regex.match?(~r/-(low|medium|high|xhigh|max)$/, model) do
+    if is_binary(model) and (Regex.match?(~r/-(low|medium|high|xhigh|max)$/, model) or orchestrator_model?(model)) do
       args
     else
       args ++ ["--effort", to_string(effort)]
     end
+  end
+
+  defp orchestrator_model?(model) do
+    model |> String.downcase() |> String.contains?("orchestrator")
   end
 
   defp maybe_flag(args, _flag, nil), do: args

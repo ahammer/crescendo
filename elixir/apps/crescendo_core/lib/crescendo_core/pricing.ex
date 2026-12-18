@@ -7,6 +7,9 @@ defmodule CrescendoCore.Pricing do
   # Rates in USD per 1M tokens: {input, cached_input, output}
   @rates [
     {"gemini-4-hydrogen", {0.25, 0.025, 1.50}},
+    {"gemini-helium", {0.35, 0.035, 2.00}},
+    {"gemini-pro-orchestrator-neon", {1.25, 0.125, 6.00}},
+    {"gemini-pro-orchestrator", {0.80, 0.08, 3.50}},
     {"gemini-4-carbon", {1.25, 0.125, 5.00}},
     {"gemini-4-neon", {2.50, 0.25, 12.00}},
     {"claude-sonnet", {3.00, 0.30, 15.00}},

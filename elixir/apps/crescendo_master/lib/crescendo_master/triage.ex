@@ -2,7 +2,7 @@ defmodule CrescendoMaster.Triage do
   @moduledoc """
   Autonomous work-item triage and scorecarding pipeline.
 
-  1. Runs a fast read-only `agy` (`gemini-4-hydrogen-medium`) structured classification
+  1. Runs a fast read-only `agy` (`gemini-helium-medium`) structured classification
      with `--json-schema` to assess `complexity`, `risk`, `platform`, `required_capabilities`,
      `impact`, `confidence`, `effort`, `alignment`, `ambiguous`, and `rationale`.
   2. When `Council.should_convene?/1` triggers (`complex`, `exceptional`, `high` risk, or
@@ -129,10 +129,11 @@ defmodule CrescendoMaster.Triage do
 
   defp default_triage_runner(prompt, opts) do
     workspace = Keyword.get(opts, :workspace, System.tmp_dir!())
-    model = Keyword.get(opts, :model, "gemini-4-hydrogen-medium")
+    model = Keyword.get(opts, :model, "gemini-helium-medium")
+    settings_json = Keyword.get(opts, :settings_json)
 
     with {:ok, mod} <- Provider.module_for(:agy),
-         {:ok, session} <- mod.start_session(workspace, model: model, mode: :read_only) do
+         {:ok, session} <- mod.start_session(workspace, model: model, settings_json: settings_json, mode: :read_only) do
       try do
         case mod.run_turn(session, prompt, json_schema: @triage_schema, timeout_ms: Keyword.get(opts, :timeout_ms, 60_000)) do
           {:ok, %{status: :ok, structured_output: %{} = out}, _} -> {:ok, out}

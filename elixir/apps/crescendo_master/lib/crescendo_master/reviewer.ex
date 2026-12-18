@@ -30,7 +30,13 @@ defmodule CrescendoMaster.Reviewer do
     prompt = build_review_prompt(item, matrix_res, diff_text)
 
     with {:ok, mod} <- Provider.module_for(route.provider),
-         {:ok, session} <- mod.start_session(workspace, model: route.model, effort: route.effort, mode: :read_only) do
+         {:ok, session} <-
+           mod.start_session(workspace,
+             model: route.model,
+             effort: route.effort,
+             settings_json: Map.get(route, :settings_json),
+             mode: :read_only
+           ) do
       try do
         case mod.run_turn(session, prompt, json_schema: @review_schema, timeout_ms: timeout_ms) do
           {:ok, %{status: :ok, structured_output: %{} = out} = res, _} ->

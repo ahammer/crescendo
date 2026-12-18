@@ -12,13 +12,17 @@ defmodule CrescendoMaster.Council do
   alias CrescendoCore.Runtime.Provider
   alias CrescendoMaster.Board
 
+  @default_gemini_settings %{
+    "orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-high"}
+  }
+
   @default_panelists [
-    %{provider: :agy, model: "gemini-4-neon-high", effort: "high"},
+    %{provider: :agy, model: "gemini-pro-orchestrator-neon", effort: "high", settings_json: @default_gemini_settings},
     %{provider: :agy, model: "claude-opus-5-5-medium", effort: "medium"},
     %{provider: :codex, model: "gpt-6.2-sol", effort: "high"}
   ]
 
-  @default_chair %{provider: :agy, model: "gemini-4-neon-high", effort: "high"}
+  @default_chair %{provider: :agy, model: "gemini-pro-orchestrator-neon", effort: "high", settings_json: @default_gemini_settings}
 
   @doc "Decides whether an incoming work item warrants a selective 3-model Council vs. fast single-model AGY triage."
   @spec should_convene?(map()) :: boolean()
@@ -230,6 +234,7 @@ defmodule CrescendoMaster.Council do
            mod.start_session(workspace,
              model: panelist.model,
              effort: panelist[:effort],
+             settings_json: panelist[:settings_json],
              mode: :read_only
            ) do
       try do

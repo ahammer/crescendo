@@ -105,6 +105,7 @@ defmodule CrescendoWorker.Executor do
              command: cmd,
              model: task["model"],
              effort: task["effort"],
+             settings_json: task["settings_json"],
              mode: mode,
              conversation_id: task["conversation_id"],
              env: env

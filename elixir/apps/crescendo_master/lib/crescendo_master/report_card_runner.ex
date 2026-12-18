@@ -557,7 +557,13 @@ defmodule CrescendoMaster.ReportCardRunner do
              "Running Report Card planner for #{project.id} on #{route.provider}/#{route.model} (tier=#{route.tier}, frontier=#{frontier?})"
            ),
          {:ok, mod} <- Provider.module_for(route.provider),
-         {:ok, session} <- mod.start_session(workspace, model: route.model, effort: route.effort, mode: :read_only) do
+         {:ok, session} <-
+           mod.start_session(workspace,
+             model: route.model,
+             effort: route.effort,
+             settings_json: Map.get(route, :settings_json),
+             mode: :read_only
+           ) do
       try do
         case mod.run_turn(session, prompt, json_schema: @report_card_schema, timeout_ms: 600_000) do
           {:ok, %{status: :ok, structured_output: %{} = out} = res, _} ->
