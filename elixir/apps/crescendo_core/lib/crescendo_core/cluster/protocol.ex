@@ -20,6 +20,8 @@ defmodule CrescendoCore.Cluster.Protocol do
     task.turn_result
     quota.probe_request
     quota.probe_result
+    workspace.remove
+    hygiene.sweep
     rpc.request
     rpc.response
   )

@@ -30,14 +30,20 @@ defmodule CrescendoMasterWeb.Router do
   end
 
   scope "/", CrescendoMasterWeb do
+    get("/artifacts/:uid", ArtifactController, :show)
     get("/api/v1/state", ApiController, :state)
     get("/api/v1/fleet", ApiController, :fleet)
+    get("/api/v1/artifacts", ApiController, :artifacts)
+    get("/api/v1/progress", ApiController, :progress)
     get("/api/v1/work/:key", ApiController, :work_item)
     get("/api/v1/work/:key/transcript", ApiController, :transcript)
 
     match(:*, "/", ApiController, :method_not_allowed)
+    match(:*, "/artifacts/:uid", ApiController, :method_not_allowed)
     match(:*, "/api/v1/state", ApiController, :method_not_allowed)
     match(:*, "/api/v1/fleet", ApiController, :fleet_method_not_allowed)
+    match(:*, "/api/v1/artifacts", ApiController, :method_not_allowed)
+    match(:*, "/api/v1/progress", ApiController, :method_not_allowed)
     match(:*, "/api/v1/work/:key", ApiController, :method_not_allowed)
     match(:*, "/api/v1/work/:key/transcript", ApiController, :method_not_allowed)
     match(:*, "/*path", ApiController, :not_found)

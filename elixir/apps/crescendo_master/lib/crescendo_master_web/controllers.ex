@@ -22,7 +22,7 @@ defmodule CrescendoMasterWeb.ApiController do
   """
   use Phoenix.Controller, formats: [:json]
 
-  alias CrescendoMaster.{Board, Governor, Orchestrator, QuotaProbe}
+  alias CrescendoMaster.{Board, DiskHygiene, Governor, Orchestrator, QuotaProbe}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
   alias CrescendoMasterWeb.Transcript
@@ -43,12 +43,53 @@ defmodule CrescendoMasterWeb.ApiController do
       active_leases: safe_call(fn -> length(LeaseManager.list_leases()) end, 0),
       governor: safe_call(fn -> Governor.snapshot() end, %{}),
       quota: safe_call(fn -> QuotaProbe.status() end, %{pool_states: %{}, snapshots: %{}}),
+      disk_hygiene: safe_call(fn -> DiskHygiene.status() end, %{}),
+      recent_artifacts_count: safe_call(fn -> length(Board.list_artifacts(hours: 48, limit: 100)) end, 0),
       summary: safe_call(fn -> Board.cycle_summary(hours: 24) end, %{}),
       cycles: safe_call(fn -> Enum.map(Board.list_cycles(limit: 10), &serialize_cycle/1) end, []),
       work_items: safe_call(fn -> Enum.map(Board.list_work_items(limit: 50), &serialize_item/1) end, [])
     }
 
     json(conn, payload)
+  end
+
+  @doc "Lists non-expired node image artifacts (max 48h window, respecting project redaction)."
+  @spec artifacts(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def artifacts(conn, params) do
+    hours = parse_int_param(params["hours"], 48, 1, 48)
+    limit = parse_int_param(params["limit"], 48, 1, 100)
+
+    opts =
+      [hours: hours, limit: limit, exclude_redacted: true]
+      |> maybe_kw(:project_id, params["project_id"])
+      |> maybe_kw(:work_item_key, params["work_item"])
+      |> maybe_kw(:node_id, params["node_id"])
+
+    list = safe_call(fn -> Board.list_artifacts(opts) end, [])
+
+    json(conn, %{
+      window_hours: hours,
+      count: length(list),
+      artifacts: Enum.map(list, &serialize_artifact/1)
+    })
+  end
+
+  @doc "Returns 6h/24h/48h progress-over-time series, samples, active cycles, and disk hygiene status."
+  @spec progress(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def progress(conn, params) do
+    hours = parse_int_param(params["hours"], 24, 1, 48)
+    project_id = params["project_id"]
+    series = safe_call(fn -> Board.progress_series(hours: hours, project_id: project_id) end, %{})
+
+    json(conn, %{
+      window_hours: hours,
+      observed_at: Map.get(series, :observed_at, DateTime.to_iso8601(DateTime.utc_now())),
+      totals: Map.get(series, :totals, %{}),
+      hourly: Map.get(series, :hourly, []),
+      samples: Enum.map(Map.get(series, :samples, []), &serialize_sample/1),
+      active_cycles: Map.get(series, :active_cycles, []),
+      disk_hygiene: safe_call(fn -> DiskHygiene.status() end, %{})
+    })
   end
 
   @spec fleet(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -149,9 +190,64 @@ defmodule CrescendoMasterWeb.ApiController do
       slots: n.slots,
       busy_slots: MapSet.size(n.active_leases),
       priority: n.priority,
-      capabilities: n.capabilities
+      capabilities: n.capabilities,
+      disk: Map.get(n, :disk),
+      disk_pressure: Atom.to_string(Map.get(n, :disk_pressure, :ok))
     }
   end
+
+  defp serialize_artifact(a) do
+    %{
+      uid: a.uid,
+      url: "/artifacts/#{a.uid}",
+      project_id: a.project_id,
+      work_item_key: a.work_item && a.work_item.key,
+      work_item_title: a.work_item && a.work_item.title,
+      cycle_number: a.cycle && a.cycle.cycle_number,
+      node_id: a.node_id,
+      node_os: a.node_os,
+      source_kind: a.source_kind,
+      filename: a.filename,
+      rel_path: a.rel_path,
+      content_type: a.content_type,
+      byte_size: a.byte_size,
+      captured_at: format_datetime(a.captured_at),
+      expires_at: format_datetime(a.expires_at)
+    }
+  end
+
+  defp serialize_sample(s) do
+    %{
+      observed_at: format_datetime(s.observed_at),
+      active_leases: s.active_leases,
+      online_slots: s.online_slots,
+      items_ready: s.items_ready,
+      items_in_progress: s.items_in_progress,
+      items_verifying: s.items_verifying,
+      items_done_24h: s.items_done_24h,
+      items_retired_24h: s.items_retired_24h,
+      master_disk_free_bytes: s.master_disk_free_bytes,
+      master_disk_used_percent: s.master_disk_used_percent,
+      node_disks: s.node_disks,
+      quota_remaining: s.quota_remaining
+    }
+  end
+
+  defp parse_int_param(nil, default, _min, _max), do: default
+
+  defp parse_int_param(val, default, min_v, max_v) when is_binary(val) do
+    case Integer.parse(val) do
+      {n, ""} -> n |> max(min_v) |> min(max_v)
+      _ -> default
+    end
+  end
+
+  defp parse_int_param(val, _default, min_v, max_v) when is_integer(val), do: val |> max(min_v) |> min(max_v)
+  defp parse_int_param(_, default, _min, _max), do: default
+
+  defp maybe_kw(opts, _k, nil), do: opts
+  defp maybe_kw(opts, _k, ""), do: opts
+  defp maybe_kw(opts, k, v), do: Keyword.put(opts, k, v)
 
   defp serialize_item(i) do
     %{

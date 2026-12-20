@@ -52,7 +52,14 @@ defmodule CrescendoMaster.ClusterMtlsTest do
     on_exit(fn -> File.rm_rf!(tmp) end)
 
     {:ok,
-     tmp: tmp, port: port, reg: reg, lm: lm, ws_root: ws_root, ca: ca, cli_tls: %{cacertfile: ca, certfile: cli_cert, keyfile: cli_key}}
+     tmp: tmp,
+     port: port,
+     reg: reg,
+     lm: lm,
+     ws_root: ws_root,
+     art_root: art_root,
+     ca: ca,
+     cli_tls: %{cacertfile: ca, certfile: cli_cert, keyfile: cli_key}}
   end
 
   test "mTLS worker registers with CN identity, executes assigned workstream, and handles remote RPC", ctx do
@@ -73,17 +80,20 @@ defmodule CrescendoMaster.ClusterMtlsTest do
     {:ok, worker} = Client.start_link(config: worker_cfg, heartbeat_ms: 60_000, verify_hostname: false)
     on_exit(fn -> if Process.alive?(worker), do: GenServer.stop(worker) end)
 
-    # Wait for node registration via mTLS CN
+    # Wait for node registration via mTLS CN (including disk telemetry)
     node = wait_until(fn -> NodeRegistry.get_node("mac-studio", ctx.reg) end)
     assert node.node_id == "mac-studio"
     assert node.status == :online
     assert "xcode" in node.capabilities
+    assert is_map(node.disk) and node.disk["total_bytes"] > 0
 
-    # Dispatch a real command workstream over mTLS WebSocket
+    # Dispatch a real command workstream over mTLS WebSocket that produces a PNG screenshot
+    png_b64 = Base.encode64(<<0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0::640>>)
+
     task = %{
       "kind" => "command",
       "work_item" => "CR-42",
-      "command" => "echo verified_on_worker"
+      "command" => "python3 -c \"import base64; open('frame.png', 'wb').write(base64.b64decode('#{png_b64}'))\" && echo verified_on_worker"
     }
 
     {:ok, lease_id} = LeaseManager.dispatch("mac-studio", task, self(), server: ctx.lm)
@@ -91,6 +101,17 @@ defmodule CrescendoMaster.ClusterMtlsTest do
     assert_receive {:lease_update, ^lease_id, "task.ack", _}, 5_000
     assert_receive {:lease_update, ^lease_id, "task.turn_result", %{"status" => "ok", "text" => text}}, 5_000
     assert String.trim(text) == "verified_on_worker"
+
+    # Verify image artifact was auto-harvested and uploaded over mTLS PUT /cluster/artifacts/:lease_id/:name
+    lease_art_dir = Path.join(ctx.art_root, lease_id)
+    assert File.dir?(lease_art_dir)
+    assert Enum.any?(File.ls!(lease_art_dir), &String.ends_with?(&1, "frame.png"))
+
+    # Verify remote workspace.remove cleans up the completed workspace on the worker
+    ws_path = Path.join(ctx.ws_root, "CR-42")
+    assert File.dir?(ws_path)
+    assert NodeRegistry.broadcast_frame("workspace.remove", %{"workspace_keys" => ["CR-42"]}, ctx.reg) == 1
+    assert wait_until(fn -> if File.exists?(ws_path), do: nil, else: :removed end) == :removed
 
     # Verify remote mTLS RPC endpoint binds peer CN
     ssl_client = TLS.client_ssl_opts(ctx.cli_tls, verify_hostname: false)

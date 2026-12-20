@@ -149,7 +149,12 @@ defmodule CrescendoMaster.Cluster.FanOut do
     task = %{
       "kind" => "command",
       "work_item" => "#{item.key}-verify-#{platform}",
+      "work_item_key" => item.key,
+      "work_item_id" => item.id,
+      "project_id" => item.project_id,
+      "source_kind" => "verification",
       "workspace_key" => "#{item.key}_verify_#{platform}",
+      "ephemeral_workspace" => true,
       "command" => cmd,
       "env" => Map.merge(target_env, %{"CRESCENDO_PR_HEAD_SHA" => pr_head_sha, "CRESCENDO_PLATFORM" => platform}),
       "timeout_ms" => timeout_ms

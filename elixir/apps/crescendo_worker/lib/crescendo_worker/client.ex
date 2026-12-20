@@ -12,7 +12,8 @@ defmodule CrescendoWorker.Client do
   require Logger
 
   alias CrescendoCore.Cluster.{Protocol, TLS}
-  alias CrescendoWorker.{Executor, HealthProbe}
+  alias CrescendoCore.Workspace
+  alias CrescendoWorker.{ArtifactHarvester, Executor, HealthProbe}
 
   @heartbeat_ms 15_000
   @max_buffer 200
@@ -48,7 +49,7 @@ defmodule CrescendoWorker.Client do
       backoff_ms: 1_000,
       heartbeat_ms: Keyword.get(opts, :heartbeat_ms, @heartbeat_ms),
       verify_hostname: Keyword.get(opts, :verify_hostname, false),
-      probe: HealthProbe.probe(config.providers)
+      probe: HealthProbe.probe(config.providers, workspace_root: config.workspace_root)
     }
 
     send(self(), :connect)
@@ -81,7 +82,7 @@ defmodule CrescendoWorker.Client do
   end
 
   def handle_info(:heartbeat, %{status: :connected} = state) do
-    probe = HealthProbe.probe(state.config.providers)
+    probe = HealthProbe.probe(state.config.providers, workspace_root: state.config.workspace_root)
     state = %{state | probe: probe}
     state = send_frame(state, "node.heartbeat", heartbeat_payload(state))
     Process.send_after(self(), :heartbeat, state.heartbeat_ms)
@@ -222,20 +223,69 @@ defmodule CrescendoWorker.Client do
   defp handle_protocol_frame(state, %{type: "task.assign", payload: %{"lease_id" => lease_id} = task}) do
     parent = self()
     config = state.config
+    verify_hostname = state.verify_hostname
+    ws_key = Workspace.safe_key(task["workspace_key"] || task["work_item"] || lease_id)
+
+    ssl_opts =
+      if String.starts_with?(config.artifact_base_url, "https://") do
+        TLS.client_ssl_opts(config.tls, verify_hostname: verify_hostname)
+      else
+        []
+      end
+
+    on_artifact = fn entry ->
+      _ = ArtifactHarvester.upload_remote(config.artifact_base_url, lease_id, entry, ssl_opts)
+      :ok
+    end
 
     {:ok, pid} =
       Task.Supervisor.start_child(state.task_sup, fn ->
         emit = fn type, payload -> send(parent, {:emit_frame, type, payload}) end
 
         try do
-          Executor.run_task(task, config.workspace_root, emit, providers: config.providers)
+          Executor.run_task(task, config.workspace_root, emit,
+            providers: config.providers,
+            on_artifact: on_artifact
+          )
         after
           send(parent, {:lease_finished, lease_id})
         end
       end)
 
     Process.monitor(pid)
-    put_in(state.active_leases[lease_id], %{pid: pid, started_at: DateTime.utc_now()})
+    put_in(state.active_leases[lease_id], %{pid: pid, workspace_key: ws_key, started_at: DateTime.utc_now()})
+  end
+
+  defp handle_protocol_frame(state, %{type: "workspace.remove", payload: payload}) do
+    keys =
+      List.wrap(payload["workspace_keys"] || []) ++
+        if(is_binary(payload["workspace_key"]), do: [payload["workspace_key"]], else: [])
+
+    active_ws_keys = active_workspace_keys(state)
+    ws_root = state.config.workspace_root
+
+    {:ok, _} =
+      Task.Supervisor.start_child(state.task_sup, fn ->
+        remove_worker_workspaces(ws_root, keys, active_ws_keys)
+      end)
+
+    state
+  end
+
+  defp handle_protocol_frame(state, %{type: "hygiene.sweep", payload: payload}) do
+    active_ws_keys = active_workspace_keys(state)
+    keep = payload |> Map.get("keep_keys", []) |> List.wrap() |> Enum.map(&Workspace.safe_key(to_string(&1))) |> MapSet.new()
+    remove_set = payload |> Map.get("remove_keys", []) |> List.wrap() |> Enum.map(&Workspace.safe_key(to_string(&1))) |> MapSet.new()
+    max_age_hours = payload["max_age_hours"] || 48
+    cutoff = System.os_time(:second) - round(max_age_hours * 3600)
+    ws_root = state.config.workspace_root
+
+    {:ok, _} =
+      Task.Supervisor.start_child(state.task_sup, fn ->
+        sweep_worker_workspaces(ws_root, active_ws_keys, keep, remove_set, cutoff)
+      end)
+
+    state
   end
 
   defp handle_protocol_frame(state, _), do: state
@@ -263,6 +313,7 @@ defmodule CrescendoWorker.Client do
       "capabilities" => state.config.capabilities,
       "locks" => state.config.locks,
       "providers" => state.probe["providers"],
+      "disk" => state.probe["disk"],
       "active_leases" => Map.keys(state.active_leases),
       "draining" => state.draining
     }
@@ -275,8 +326,64 @@ defmodule CrescendoWorker.Client do
       "slots" => state.config.slots,
       "free_slots" => max(state.config.slots - map_size(state.active_leases), 0),
       "active_leases" => Map.keys(state.active_leases),
-      "providers" => state.probe["providers"]
+      "providers" => state.probe["providers"],
+      "disk" => state.probe["disk"]
     }
+  end
+
+  defp active_workspace_keys(state) do
+    state.active_leases
+    |> Map.values()
+    |> Enum.map(&Map.get(&1, :workspace_key))
+    |> Enum.filter(&is_binary/1)
+    |> MapSet.new()
+  end
+
+  defp remove_worker_workspaces(ws_root, keys, active_ws_keys) do
+    Enum.each(keys, fn raw_key ->
+      safe = Workspace.safe_key(to_string(raw_key))
+      target = Path.join(ws_root, safe)
+
+      if not MapSet.member?(active_ws_keys, safe) and
+           not String.ends_with?(safe, "_report_card") and
+           File.dir?(target) do
+        _ = Workspace.remove(ws_root, target)
+      end
+    end)
+  end
+
+  defp sweep_worker_workspaces(ws_root, active_ws_keys, keep, remove_set, cutoff) do
+    case File.ls(ws_root) do
+      {:ok, names} ->
+        Enum.each(names, fn name ->
+          maybe_remove_worker_workspace(ws_root, name, active_ws_keys, keep, remove_set, cutoff)
+        end)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp maybe_remove_worker_workspace(ws_root, name, active_ws_keys, keep, remove_set, cutoff) do
+    protected? =
+      MapSet.member?(active_ws_keys, name) or
+        MapSet.member?(keep, name) or
+        String.ends_with?(name, "_report_card")
+
+    if not protected? do
+      full = Path.join(ws_root, name)
+
+      stale? =
+        case File.lstat(full, time: :posix) do
+          {:ok, %File.Stat{type: :directory, mtime: mtime}} ->
+            MapSet.member?(remove_set, name) or mtime < cutoff
+
+          _ ->
+            false
+        end
+
+      if stale?, do: _ = Workspace.remove(ws_root, full)
+    end
   end
 
   defp send_or_buffer(%{status: :connected} = state, type, payload), do: send_frame(state, type, payload)

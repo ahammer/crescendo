@@ -13,6 +13,9 @@ defmodule CrescendoWorker.Executor do
 
   alias CrescendoCore.Runtime.{Event, ProcessControl, Provider}
   alias CrescendoCore.Workspace
+  alias CrescendoWorker.ArtifactHarvester
+
+  @default_artifact_poll_ms 15_000
 
   @doc "Runs a single task assignment map, invoking `emit.(frame_type, payload)` for lifecycle and streaming events."
   @spec run_task(map(), Path.t(), (String.t(), map() -> any()), keyword()) :: {:ok, map()} | {:error, term()}
@@ -21,33 +24,75 @@ defmodule CrescendoWorker.Executor do
     lease_id = task["lease_id"] || "lease_local"
     ws_key = task["workspace_key"] || task["work_item"] || lease_id
     hooks = task["hooks"] || %{}
-    env = Map.merge(%{"CRESCENDO_WORK_ITEM" => to_string(task["work_item"] || "")}, task["env"] || %{})
+    {artifact_dir, env} = prepare_task_env(lease_id, task)
 
     emit.("task.ack", %{"lease_id" => lease_id})
     emit.("task.phase", %{"lease_id" => lease_id, "phase" => "workspace"})
 
     with {:ok, workspace} <- Workspace.prepare(workspace_root, ws_key, hooks: hooks, env: env) do
-      try do
-        emit.("task.phase", %{"lease_id" => lease_id, "phase" => "before_run"})
-
-        case Workspace.run_hook(hooks, "before_run", workspace, env: env) do
-          :ok ->
-            execute_body(task, lease_id, workspace, env, emit, opts)
-
-          {:error, reason} ->
-            result = %{"lease_id" => lease_id, "status" => "error", "error" => inspect(reason)}
-            emit.("task.turn_result", result)
-            {:error, reason}
-        end
-      after
-        emit.("task.phase", %{"lease_id" => lease_id, "phase" => "cleanup"})
-        _ = Workspace.run_hook(hooks, "after_run", workspace, env: env)
-      end
+      run_prepared_workspace(task, lease_id, workspace_root, workspace, artifact_dir, hooks, env, emit, opts)
     else
       {:error, reason} ->
+        _ = File.rm_rf(artifact_dir)
         result = %{"lease_id" => lease_id, "status" => "error", "error" => inspect(reason)}
         emit.("task.turn_result", result)
         {:error, reason}
+    end
+  end
+
+  defp prepare_task_env(lease_id, task) do
+    artifact_dir = Path.join(System.tmp_dir!(), "crescendo_art_#{Workspace.safe_key(lease_id)}")
+    _ = File.mkdir_p(artifact_dir)
+
+    env =
+      %{
+        "CARGO_INCREMENTAL" => "0",
+        "CRESCENDO_WORK_ITEM" => to_string(task["work_item"] || ""),
+        "CRESCENDO_ARTIFACT_DIR" => artifact_dir
+      }
+      |> Map.merge(task["env"] || %{})
+
+    {artifact_dir, env}
+  end
+
+  defp run_prepared_workspace(task, lease_id, workspace_root, workspace, artifact_dir, hooks, env, emit, opts) do
+    started_unix = System.os_time(:second)
+    harvester = maybe_start_harvester(harvest_roots(artifact_dir, workspace, env, task), started_unix, opts)
+
+    emit_with_flush = fn
+      "task.turn_result", payload ->
+        flush_and_stop_harvester(harvester)
+        emit.("task.turn_result", payload)
+
+      type, payload ->
+        emit.(type, payload)
+    end
+
+    try do
+      emit.("task.phase", %{"lease_id" => lease_id, "phase" => "before_run"})
+
+      case Workspace.run_hook(hooks, "before_run", workspace, env: env) do
+        :ok ->
+          execute_body(task, lease_id, workspace, env, emit_with_flush, opts)
+
+        {:error, reason} ->
+          result = %{"lease_id" => lease_id, "status" => "error", "error" => inspect(reason)}
+          emit_with_flush.("task.turn_result", result)
+          {:error, reason}
+      end
+    after
+      finalize_workspace(task, lease_id, workspace_root, workspace, artifact_dir, hooks, env, emit, harvester)
+    end
+  end
+
+  defp finalize_workspace(task, lease_id, workspace_root, workspace, artifact_dir, hooks, env, emit, harvester) do
+    flush_and_stop_harvester(harvester)
+    emit.("task.phase", %{"lease_id" => lease_id, "phase" => "cleanup"})
+    _ = Workspace.run_hook(hooks, "after_run", workspace, env: env)
+    _ = File.rm_rf(artifact_dir)
+
+    if task["ephemeral_workspace"] == true do
+      _ = Workspace.remove(workspace_root, workspace, hooks: hooks, env: env)
     end
   end
 
@@ -159,4 +204,63 @@ defmodule CrescendoWorker.Executor do
   defp parse_mode(:read_only), do: :read_only
   defp parse_mode(:plan), do: :plan
   defp parse_mode(_), do: :auto
+
+  defp harvest_roots(artifact_dir, workspace, env, task) do
+    env_roots =
+      [
+        Map.get(env, "CRESCENDO_EVIDENCE_DIR"),
+        Map.get(env, "METALRAIN_SYMPHONY_EVIDENCE_ROOT")
+      ] ++ List.wrap(task["artifact_dirs"] || [])
+
+    [artifact_dir, workspace | env_roots]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp maybe_start_harvester(roots, started_unix, opts) do
+    case Keyword.get(opts, :on_artifact) do
+      fun when is_function(fun, 1) ->
+        poll_ms = Keyword.get(opts, :artifact_poll_ms, @default_artifact_poll_ms)
+        harvest_opts = Keyword.get(opts, :harvest_opts, [])
+
+        spawn_link(fn ->
+          harvester_loop(roots, started_unix, %{}, fun, poll_ms, harvest_opts)
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp harvester_loop(roots, started_unix, seen, on_artifact, poll_ms, harvest_opts) do
+    receive do
+      {:flush_and_stop, caller, ref} ->
+        _ = ArtifactHarvester.harvest_once(roots, started_unix, seen, on_artifact, harvest_opts)
+        send(caller, {:harvester_flushed, ref})
+        :ok
+    after
+      poll_ms ->
+        next_seen = ArtifactHarvester.harvest_once(roots, started_unix, seen, on_artifact, harvest_opts)
+        harvester_loop(roots, started_unix, next_seen, on_artifact, poll_ms, harvest_opts)
+    end
+  end
+
+  defp flush_and_stop_harvester(nil), do: :ok
+
+  defp flush_and_stop_harvester(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      ref = make_ref()
+      send(pid, {:flush_and_stop, self(), ref})
+
+      receive do
+        {:harvester_flushed, ^ref} -> :ok
+      after
+        10_000 ->
+          Process.exit(pid, :kill)
+          :ok
+      end
+    else
+      :ok
+    end
+  end
 end

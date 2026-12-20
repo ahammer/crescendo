@@ -14,9 +14,10 @@ defmodule CrescendoMaster.ReportCardRunner do
   require Logger
 
   alias CrescendoCore.Runtime.{ProcessControl, Provider}
-  alias CrescendoMaster.{Board, GitHubPR, QuotaProbe}
+  alias CrescendoMaster.{Board, DiskHygiene, GitHubPR, QuotaProbe}
   alias CrescendoMaster.Routing.{PolicyState, Resolver}
   alias CrescendoMaster.Schema.{Cycle, Project, WorkItem}
+  alias CrescendoWorker.ArtifactHarvester
 
   @categories ~w(
     performance_budgets
@@ -168,7 +169,9 @@ defmodule CrescendoMaster.ReportCardRunner do
          source_sha = read_head_sha(workspace),
          evidence_dir = Path.join([state_root, "evidence", project.id, "cycles", "cycle-#{cycle.cycle_number}"]),
          :ok <- reset_evidence_dir(evidence_dir),
+         probe_started_unix = System.os_time(:second),
          probe_results = run_probes(project, workspace, evidence_dir, cfg.probes, opts),
+         _ = harvest_report_card_images(project, cycle, evidence_dir, probe_started_unix, state_root),
          {:ok, agent_out} <- run_report_card_agent(project, cycle, workspace, source_sha, probe_results, cfg, state_root, opts) do
       finalize_report_card(project, cycle, workspace, source_sha, evidence_dir, probe_results, agent_out, cfg, opts)
     else
@@ -270,6 +273,7 @@ defmodule CrescendoMaster.ReportCardRunner do
       {:ok, updated} = Board.update_work_item(item, %{state: "retired", retired_reason: reason})
       _ = Board.append_workpad(updated, "Retired at cycle close: #{reason}")
       close_retired_pr(project, updated, reason, opts)
+      DiskHygiene.reclaim_work_item_workspaces(updated)
       updated
     end)
   end
@@ -507,8 +511,54 @@ defmodule CrescendoMaster.ReportCardRunner do
     |> Map.new(fn {k, v} ->
       {k, String.replace(to_string(v), "${CRESCENDO_SLOT}", "report_card")}
     end)
+    |> Map.put_new("CARGO_INCREMENTAL", "0")
     |> Map.put("CRESCENDO_SLOT", "report_card")
     |> Map.put("CRESCENDO_EVIDENCE_DIR", evidence_dir)
+  end
+
+  defp harvest_report_card_images(project, cycle, evidence_dir, since_unix, state_root) do
+    {entries, _seen} = ArtifactHarvester.scan_new_images([evidence_dir], since_unix, %{}, max_images: 24)
+    art_root = Path.join(state_root, "artifacts")
+    subdir = "cycle_#{cycle.id}"
+    dest_dir = Path.join(art_root, subdir)
+    node_os = Atom.to_string(ProcessControl.platform())
+
+    Enum.each(entries, fn entry ->
+      uid = "art_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      safe_name = entry.filename |> Path.basename() |> String.replace(~r/[^A-Za-z0-9._-]+/, "_")
+      storage_rel = Path.join(subdir, "#{uid}_#{safe_name}")
+      dest = Path.join(art_root, storage_rel)
+      sha256 = Base.encode16(:crypto.hash(:sha256, entry.bytes), case: :lower)
+      now = DateTime.utc_now()
+
+      with :ok <- File.mkdir_p(dest_dir),
+           :ok <- File.write(dest, entry.bytes),
+           {:ok, art} <-
+             Board.record_artifact(%{
+               uid: uid,
+               project_id: project.id,
+               cycle_id: cycle.id,
+               node_id: "report-card",
+               node_os: node_os,
+               source_kind: "report_card",
+               filename: safe_name,
+               rel_path: entry.rel_path,
+               content_type: entry.content_type,
+               byte_size: entry.byte_size,
+               storage_path: storage_rel,
+               sha256: sha256,
+               captured_at: now,
+               expires_at: DateTime.add(now, 48 * 3600, :second)
+             }) do
+        if Process.whereis(CrescendoMaster.PubSub) do
+          Phoenix.PubSub.broadcast(CrescendoMaster.PubSub, "crescendo:updates", {:artifact_captured, art.uid})
+        end
+      end
+    end)
+
+    :ok
+  rescue
+    _ -> :ok
   end
 
   defp run_report_card_agent(project, cycle, workspace, source_sha, probe_results, cfg, state_root, opts) do

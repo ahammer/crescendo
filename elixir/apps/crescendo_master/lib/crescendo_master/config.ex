@@ -20,6 +20,7 @@ defmodule CrescendoMaster.Config do
           providers: map(),
           pool_rules: map(),
           quiet_windows: map(),
+          hygiene: map(),
           projects: [map()]
         }
 
@@ -51,10 +52,55 @@ defmodule CrescendoMaster.Config do
          providers: providers,
          pool_rules: extract_pool_rules(providers),
          quiet_windows: Map.get(raw, "quiet_windows", %{}),
+         hygiene: parse_hygiene(Map.get(raw, "hygiene", %{})),
          projects: projects
        }}
     end
   end
+
+  @doc "Returns normalized disk-space hygiene settings merged with safe defaults."
+  @spec default_hygiene() :: map()
+  def default_hygiene do
+    %{
+      enabled: true,
+      retention_hours: 48,
+      check_interval_ms: 300_000,
+      soft_free_gb: 100.0,
+      soft_used_percent: 80.0,
+      hard_free_gb: 25.0,
+      hard_used_percent: 92.0,
+      cargo_incremental: false,
+      cargo_slot_max_gb: 25.0,
+      max_artifacts_mb: 2048,
+      strip_evidence_binaries_mb: 10
+    }
+  end
+
+  defp parse_hygiene(raw) when is_map(raw) do
+    d = default_hygiene()
+
+    %{
+      enabled: Map.get(raw, "enabled", d.enabled) != false,
+      retention_hours: parse_pos_int(raw["retention_hours"], d.retention_hours),
+      check_interval_ms: parse_pos_int(raw["check_interval_ms"], d.check_interval_ms),
+      soft_free_gb: parse_pos_float(raw["soft_free_gb"], d.soft_free_gb),
+      soft_used_percent: parse_pos_float(raw["soft_used_percent"], d.soft_used_percent),
+      hard_free_gb: parse_pos_float(raw["hard_free_gb"], d.hard_free_gb),
+      hard_used_percent: parse_pos_float(raw["hard_used_percent"], d.hard_used_percent),
+      cargo_incremental: Map.get(raw, "cargo_incremental", d.cargo_incremental) == true,
+      cargo_slot_max_gb: parse_pos_float(raw["cargo_slot_max_gb"], d.cargo_slot_max_gb),
+      max_artifacts_mb: parse_pos_int(raw["max_artifacts_mb"], d.max_artifacts_mb),
+      strip_evidence_binaries_mb: parse_pos_int(raw["strip_evidence_binaries_mb"], d.strip_evidence_binaries_mb)
+    }
+  end
+
+  defp parse_hygiene(_), do: default_hygiene()
+
+  defp parse_pos_int(v, _default) when is_integer(v) and v > 0, do: v
+  defp parse_pos_int(_, default), do: default
+
+  defp parse_pos_float(v, _default) when is_number(v) and v > 0, do: v / 1
+  defp parse_pos_float(_, default), do: default
 
   defp parse_cluster(cluster_raw, raw, base_dir, state_root) do
     %{

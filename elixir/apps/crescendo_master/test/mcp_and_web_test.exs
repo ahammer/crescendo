@@ -4,11 +4,12 @@ defmodule CrescendoMaster.McpAndWebTest do
   import Phoenix.LiveViewTest
   import Plug.Test
 
-  alias CrescendoMaster.{Board, CLI, Governor, MCPServer, Orchestrator}
+  alias CrescendoMaster.{Board, CLI, DiskHygiene, Governor, MCPServer, Orchestrator}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMasterWeb.Endpoint
 
   @endpoint CrescendoMasterWeb.Endpoint
+  @png_bytes <<0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0::640>>
 
   setup do
     tmp = Path.join(System.tmp_dir!(), "crescendo_mcp_web_#{System.unique_integer([:positive])}")
@@ -443,5 +444,174 @@ defmodule CrescendoMaster.McpAndWebTest do
     assert :ok = CLI.run(["cluster", "cert", "master", pki, "--sans", "DNS:localhost,IP:127.0.0.1"])
     assert :ok = CLI.run(["cluster", "bundle", pki, "win-desktop", "wss://192.168.1.10:4281/cluster/ws", "--os", "windows"])
     assert File.regular?(Path.join([pki, "bundles", "win-desktop", "worker.yml"]))
+  end
+
+  test "Read-only artifact serving, /api/v1/artifacts, /api/v1/progress, and LiveView visuals/progress UX", %{tmp: tmp} do
+    now = DateTime.utc_now()
+    {:ok, _} = Board.upsert_project(%{id: "secret", name: "Secret", repo_slug: "org/secret", redact: true})
+    {:ok, item} = Board.create_work_item(%{project_id: "metalrain", title: "Render HUD overlay", state: "done"})
+    {:ok, secret_item} = Board.create_work_item(%{project_id: "secret", title: "Private task"})
+
+    art_dir = Path.join([tmp, "artifacts", "lease_ui"])
+    File.mkdir_p!(art_dir)
+    File.write!(Path.join(art_dir, "art_pub_hud.png"), @png_bytes)
+    File.write!(Path.join(art_dir, "art_exp_old.png"), @png_bytes)
+    File.write!(Path.join(art_dir, "art_sec_priv.png"), @png_bytes)
+
+    {:ok, pub_art} =
+      Board.record_artifact(%{
+        uid: "art_pub",
+        project_id: "metalrain",
+        work_item_id: item.id,
+        lease_id: "lease_ui",
+        node_id: "linux-main",
+        node_os: "linux",
+        source_kind: "delivery",
+        filename: "hud.png",
+        rel_path: "renders/hud.png",
+        content_type: "image/png",
+        byte_size: byte_size(@png_bytes),
+        storage_path: "lease_ui/art_pub_hud.png",
+        sha256: "pub1",
+        captured_at: now,
+        expires_at: DateTime.add(now, 48 * 3600, :second)
+      })
+
+    {:ok, exp_art} =
+      Board.record_artifact(%{
+        uid: "art_exp",
+        project_id: "metalrain",
+        work_item_id: item.id,
+        lease_id: "lease_ui",
+        node_id: "linux-main",
+        node_os: "linux",
+        filename: "old.png",
+        content_type: "image/png",
+        byte_size: byte_size(@png_bytes),
+        storage_path: "lease_ui/art_exp_old.png",
+        sha256: "exp1",
+        captured_at: DateTime.add(now, -50 * 3600, :second),
+        expires_at: DateTime.add(now, -2 * 3600, :second)
+      })
+
+    {:ok, sec_art} =
+      Board.record_artifact(%{
+        uid: "art_sec",
+        project_id: "secret",
+        work_item_id: secret_item.id,
+        lease_id: "lease_ui",
+        node_id: "linux-main",
+        node_os: "linux",
+        filename: "priv.png",
+        content_type: "image/png",
+        byte_size: byte_size(@png_bytes),
+        storage_path: "lease_ui/art_sec_priv.png",
+        sha256: "sec1",
+        captured_at: now,
+        expires_at: DateTime.add(now, 48 * 3600, :second)
+      })
+
+    {:ok, _} =
+      Board.record_progress_sample(%{
+        observed_at: now,
+        active_leases: 2,
+        online_slots: 4,
+        master_disk_free_bytes: 500 * 1_073_741_824,
+        master_disk_used_percent: 32.5,
+        quota_remaining: %{"agy:gemini" => 88.0, "codex" => 95.0}
+      })
+
+    # Public artifact returns 200 with image bytes & nosniff
+    c_pub = conn(:get, "/artifacts/#{pub_art.uid}") |> Endpoint.call([])
+    assert c_pub.status == 200
+    assert c_pub.resp_body == @png_bytes
+    assert Plug.Conn.get_resp_header(c_pub, "x-content-type-options") == ["nosniff"]
+
+    # Expired and redacted project artifacts return 404
+    assert (conn(:get, "/artifacts/#{exp_art.uid}") |> Endpoint.call([])).status == 404
+    assert (conn(:get, "/artifacts/#{sec_art.uid}") |> Endpoint.call([])).status == 404
+
+    # Non-GET methods rejected with 405
+    assert (conn(:post, "/artifacts/#{pub_art.uid}", %{}) |> Endpoint.call([])).status == 405
+    assert (conn(:post, "/api/v1/artifacts", %{}) |> Endpoint.call([])).status == 405
+    assert (conn(:delete, "/api/v1/progress") |> Endpoint.call([])).status == 405
+
+    # JSON /api/v1/artifacts excludes expired and redacted
+    c_list = conn(:get, "/api/v1/artifacts?hours=48") |> Endpoint.call([])
+    assert c_list.status == 200
+    art_payload = Jason.decode!(c_list.resp_body)
+    assert art_payload["count"] == 1
+    assert hd(art_payload["artifacts"])["uid"] == pub_art.uid
+
+    # JSON /api/v1/progress returns hourly buckets & samples
+    c_prog = conn(:get, "/api/v1/progress?hours=24") |> Endpoint.call([])
+    assert c_prog.status == 200
+    prog_payload = Jason.decode!(c_prog.resp_body)
+    assert prog_payload["window_hours"] == 24
+    assert length(prog_payload["hourly"]) == 24
+    assert length(prog_payload["samples"]) == 1
+
+    # DashboardLive renders visuals, progress charts, disk hygiene, time-window toggle & lightbox
+    {:ok, view, html} = live(build_conn(), "/")
+    assert html =~ "Live Fleet Pulse"
+    assert html =~ "Recent Node Visuals (48h)"
+    assert html =~ "Throughput Over Time (24h)"
+    assert html =~ "Disk Space Hygiene (48h TTL)"
+    assert html =~ "hud.png"
+    refute html =~ "priv.png"
+
+    html_48 = render_click(view, "set_hours", %{"hours" => "48"})
+    assert html_48 =~ "Throughput Over Time (48h)"
+
+    html_lb = render_click(view, "open_lightbox", %{"uid" => pub_art.uid})
+    assert html_lb =~ "lightbox-backdrop"
+    assert html_lb =~ "renders/hud.png"
+
+    html_closed = render_click(view, "close_lightbox", %{})
+    refute html_closed =~ "lightbox-backdrop"
+
+    # WorkItemLive renders item visual gallery & lifecycle timeline
+    {:ok, _wview, whtml} = live(build_conn(), "/work/#{item.key}")
+    assert whtml =~ "Captured Visual Artifacts (48h)"
+    assert whtml =~ "hud.png"
+    assert whtml =~ "Lifecycle Timeline"
+  end
+
+  test "MCPServer exposes crescendo_disk_status (read-only) and crescendo_disk_cleanup (operator-only)", %{tmp: tmp} do
+    start_supervised!({DiskHygiene, state_root: tmp, workspace_root: Path.join(tmp, "workspaces"), auto_tick: false})
+
+    op_state = %{initialized: true, operator: true, state_root: tmp}
+    worker_state = %{initialized: true, operator: false, state_root: tmp}
+
+    {status_reply, _} =
+      MCPServer.handle(
+        %{"jsonrpc" => "2.0", "id" => 20, "method" => "tools/call", "params" => %{"name" => "crescendo_disk_status", "arguments" => %{}}},
+        worker_state
+      )
+
+    assert status_reply["result"]["isError"] == false
+    assert status_reply["result"]["structuredContent"].watermarks.retention_hours == 48
+
+    {denied, _} =
+      MCPServer.handle(
+        %{"jsonrpc" => "2.0", "id" => 21, "method" => "tools/call", "params" => %{"name" => "crescendo_disk_cleanup", "arguments" => %{}}},
+        worker_state
+      )
+
+    assert denied["result"]["isError"] == true
+
+    {cleaned, _} =
+      MCPServer.handle(
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 22,
+          "method" => "tools/call",
+          "params" => %{"name" => "crescendo_disk_cleanup", "arguments" => %{"mode" => "normal"}}
+        },
+        op_state
+      )
+
+    assert cleaned["result"]["isError"] == false
+    assert is_integer(cleaned["result"]["structuredContent"].bytes_reclaimed)
   end
 end

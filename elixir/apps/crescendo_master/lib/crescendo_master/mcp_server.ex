@@ -8,7 +8,7 @@ defmodule CrescendoMaster.MCPServer do
   """
 
   alias CrescendoCore.MCP.JsonRpc
-  alias CrescendoMaster.{AutopilotRunner, Board, Council, Governor, QuotaProbe, ReportCardRunner}
+  alias CrescendoMaster.{AutopilotRunner, Board, Council, DiskHygiene, Governor, QuotaProbe, ReportCardRunner}
   alias CrescendoMaster.Cluster.{LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.PolicyState
   alias CrescendoMasterWeb.Transcript
@@ -242,6 +242,20 @@ defmodule CrescendoMaster.MCPServer do
         false,
         %{"project_id" => %{"type" => "string"}},
         ["project_id"]
+      ),
+      tool(
+        "crescendo_disk_status",
+        "Read Master and per-node disk usage, managed directory sizes, 48h retention state, and watermark pressure.",
+        true,
+        %{},
+        []
+      ),
+      tool(
+        "crescendo_disk_cleanup",
+        "Trigger an immediate disk-space hygiene sweep (mode: normal | aggressive | cycle).",
+        false,
+        %{"mode" => %{"type" => "string", "enum" => ~w(normal aggressive cycle)}},
+        []
       )
     ]
   end
@@ -295,13 +309,36 @@ defmodule CrescendoMaster.MCPServer do
     nodes = safe_call(fn -> NodeRegistry.list_nodes() end, [])
     leases = safe_call(fn -> LeaseManager.list_leases() end, [])
     gov = safe_call(fn -> Governor.snapshot() end, %{})
+    hygiene = safe_call(fn -> DiskHygiene.status() end, %{})
 
     {:ok,
      %{
        nodes: Enum.map(nodes, &serialize_node/1),
        active_leases: length(leases),
-       governor: gov
+       governor: gov,
+       disk_hygiene: hygiene
      }}
+  end
+
+  defp call_tool("crescendo_disk_status", _args, _state) do
+    nodes = safe_call(fn -> NodeRegistry.list_nodes() end, [])
+    hygiene = safe_call(fn -> DiskHygiene.status() end, %{})
+
+    {:ok,
+     Map.put(
+       hygiene,
+       :nodes,
+       Enum.map(
+         nodes,
+         &%{
+           node_id: &1.node_id,
+           os: &1.os,
+           status: Atom.to_string(&1.status),
+           disk: &1.disk,
+           disk_pressure: Atom.to_string(&1.disk_pressure)
+         }
+       )
+     )}
   end
 
   defp call_tool("crescendo_quota_status", _args, _state) do
@@ -450,6 +487,10 @@ defmodule CrescendoMaster.MCPServer do
     end
   end
 
+  defp call_tool("crescendo_disk_cleanup", args, _state) do
+    DiskHygiene.run_sweep(mode: args["mode"] || "normal")
+  end
+
   defp call_tool(unknown, _args, _state), do: {:error, "unknown tool or invalid arguments: #{unknown}"}
 
   defp state_root(state), do: Map.get(state, :state_root) || Application.get_env(:crescendo_master, :state_root, System.tmp_dir!())
@@ -518,7 +559,9 @@ defmodule CrescendoMaster.MCPServer do
       busy_slots: MapSet.size(n.active_leases),
       priority: n.priority,
       capabilities: n.capabilities,
-      providers: n.providers
+      providers: n.providers,
+      disk: n.disk,
+      disk_pressure: Atom.to_string(Map.get(n, :disk_pressure, :ok))
     }
   end
 

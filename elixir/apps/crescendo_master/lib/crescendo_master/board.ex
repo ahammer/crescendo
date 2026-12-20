@@ -14,9 +14,11 @@ defmodule CrescendoMaster.Board do
   alias CrescendoMaster.Repo
 
   alias CrescendoMaster.Schema.{
+    Artifact,
     CouncilBallot,
     CouncilSession,
     Cycle,
+    ProgressSample,
     Project,
     QuotaSnapshot,
     ReportCard,
@@ -603,6 +605,325 @@ defmodule CrescendoMaster.Board do
     )
     |> Repo.one() || 0
   end
+
+  # --- Artifacts (48h TTL) ---
+
+  @doc "Records a captured image artifact, deduplicating identical `{lease_id, sha256}` uploads."
+  @spec record_artifact(map()) :: {:ok, Artifact.t()} | {:error, Ecto.Changeset.t()}
+  def record_artifact(attrs) when is_map(attrs) do
+    now = DateTime.utc_now()
+
+    params =
+      attrs
+      |> normalize_keys()
+      |> Map.put_new("uid", "art_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
+      |> Map.put_new("captured_at", now)
+      |> Map.put_new("expires_at", DateTime.add(now, 48 * 3600, :second))
+
+    case existing_lease_artifact(params["lease_id"], params["sha256"]) do
+      %Artifact{} = existing -> {:ok, existing}
+      nil -> %Artifact{} |> Artifact.changeset(params) |> Repo.insert()
+    end
+  end
+
+  @doc "Fetches a single artifact by `uid` with its project, work item, and cycle preloaded."
+  @spec get_artifact_by_uid(String.t()) :: Artifact.t() | nil
+  def get_artifact_by_uid(uid) when is_binary(uid) do
+    from(a in Artifact, where: a.uid == ^uid, preload: [:project, :work_item, :cycle, :run])
+    |> Repo.one()
+  end
+
+  @doc "Lists non-expired image artifacts ordered newest first, respecting redaction and a max 48h window."
+  @spec list_artifacts(keyword()) :: [Artifact.t()]
+  def list_artifacts(opts \\ []) do
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+    hours = opts |> Keyword.get(:hours, 48) |> clamp_range(1, 48)
+    limit = opts |> Keyword.get(:limit, 48) |> clamp_range(1, 100)
+    since = DateTime.add(now, -hours * 3600, :second)
+    exclude_redacted? = Keyword.get(opts, :exclude_redacted, true)
+
+    base =
+      from(a in Artifact,
+        left_join: p in Project,
+        on: p.id == a.project_id,
+        left_join: w in WorkItem,
+        on: w.id == a.work_item_id,
+        where: a.expires_at > ^now and a.captured_at >= ^since,
+        order_by: [desc: a.captured_at, desc: a.id],
+        limit: ^limit,
+        preload: [:project, :work_item, :cycle, :run]
+      )
+
+    base
+    |> maybe_exclude_redacted(exclude_redacted?)
+    |> filter_artifact_opt(:project_id, Keyword.get(opts, :project_id))
+    |> filter_artifact_opt(:work_item_id, Keyword.get(opts, :work_item_id))
+    |> filter_artifact_opt(:work_item_key, Keyword.get(opts, :work_item_key))
+    |> filter_artifact_opt(:cycle_id, Keyword.get(opts, :cycle_id))
+    |> filter_artifact_opt(:node_id, Keyword.get(opts, :node_id))
+    |> filter_artifact_opt(:lease_id, Keyword.get(opts, :lease_id))
+    |> Repo.all()
+  end
+
+  @doc "Returns a map of `work_item_id => non_expired_artifact_count` for the given work item ids."
+  @spec artifact_counts_by_work_item_ids([integer()]) :: %{optional(integer()) => non_neg_integer()}
+  def artifact_counts_by_work_item_ids([]), do: %{}
+
+  def artifact_counts_by_work_item_ids(ids) when is_list(ids) do
+    now = DateTime.utc_now()
+
+    from(a in Artifact,
+      where: a.work_item_id in ^ids and a.expires_at > ^now,
+      group_by: a.work_item_id,
+      select: {a.work_item_id, count(a.id)}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  @doc "Deletes all expired artifact rows (`expires_at <= cutoff`) and returns their `storage_path`s."
+  @spec delete_expired_artifacts(DateTime.t()) :: [String.t()]
+  def delete_expired_artifacts(cutoff \\ DateTime.utc_now()) do
+    expired =
+      from(a in Artifact, where: a.expires_at <= ^cutoff, select: {a.id, a.storage_path})
+      |> Repo.all()
+
+    ids = Enum.map(expired, &elem(&1, 0))
+    if ids != [], do: Repo.delete_all(from(a in Artifact, where: a.id in ^ids))
+    Enum.map(expired, &elem(&1, 1))
+  end
+
+  @doc "Evicts oldest artifact rows until total `byte_size <= max_bytes`, returning evicted `storage_path`s."
+  @spec evict_artifacts_over_bytes(non_neg_integer()) :: [String.t()]
+  def evict_artifacts_over_bytes(max_bytes) when is_integer(max_bytes) and max_bytes >= 0 do
+    rows =
+      from(a in Artifact, order_by: [desc: a.captured_at, desc: a.id], select: {a.id, a.byte_size, a.storage_path})
+      |> Repo.all()
+
+    {to_evict_ids, to_evict_paths, _kept_bytes} =
+      Enum.reduce(rows, {[], [], 0}, fn {id, size, path}, {ids, paths, total} ->
+        if total + size <= max_bytes do
+          {ids, paths, total + size}
+        else
+          {[id | ids], [path | paths], total}
+        end
+      end)
+
+    if to_evict_ids != [], do: Repo.delete_all(from(a in Artifact, where: a.id in ^to_evict_ids))
+    to_evict_paths
+  end
+
+  # --- Progress Samples & 48h Time-Series Analytics ---
+
+  @doc "Persists a periodic progress & resource sample."
+  @spec record_progress_sample(map()) :: {:ok, ProgressSample.t()} | {:error, Ecto.Changeset.t()}
+  def record_progress_sample(attrs) when is_map(attrs) do
+    params =
+      attrs
+      |> normalize_keys()
+      |> Map.put_new("observed_at", DateTime.utc_now())
+
+    %ProgressSample{} |> ProgressSample.changeset(params) |> Repo.insert()
+  end
+
+  @doc "Lists progress samples within the last `hours` (clamped 1..48), ordered chronologically."
+  @spec list_progress_samples(keyword()) :: [ProgressSample.t()]
+  def list_progress_samples(opts \\ []) do
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+    hours = opts |> Keyword.get(:hours, 48) |> clamp_range(1, 48)
+    since = DateTime.add(now, -hours * 3600, :second)
+
+    from(s in ProgressSample, where: s.observed_at >= ^since, order_by: [asc: s.observed_at])
+    |> Repo.all()
+  end
+
+  @doc "Deletes progress samples older than `cutoff`."
+  @spec prune_progress_samples(DateTime.t()) :: non_neg_integer()
+  def prune_progress_samples(cutoff) do
+    {count, _} = Repo.delete_all(from(s in ProgressSample, where: s.observed_at < ^cutoff))
+    count
+  end
+
+  @doc "Deletes quota snapshots older than `cutoff`."
+  @spec prune_quota_snapshots(DateTime.t()) :: non_neg_integer()
+  def prune_quota_snapshots(cutoff) do
+    {count, _} = Repo.delete_all(from(q in QuotaSnapshot, where: q.observed_at < ^cutoff))
+    count
+  end
+
+  @doc "Lists terminal (`done`/`retired`) work items for disk hygiene orphan reclamation."
+  @spec list_terminal_work_item_keys() :: [%{key: String.t(), project_id: String.t(), updated_at: DateTime.t()}]
+  def list_terminal_work_item_keys do
+    from(w in WorkItem,
+      where: w.state in ["done", "retired"],
+      select: %{key: w.key, project_id: w.project_id, updated_at: w.updated_at}
+    )
+    |> Repo.all()
+  end
+
+  @doc "Computes progress-over-time analytics for the last `6h`, `24h`, or `48h` window."
+  @spec progress_series(keyword()) :: map()
+  def progress_series(opts \\ []) do
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+    hours = opts |> Keyword.get(:hours, 24) |> clamp_range(1, 48)
+    project_id = Keyword.get(opts, :project_id)
+    since = DateTime.add(now, -hours * 3600, :second)
+
+    terminal_items = query_terminal_items_since(since, project_id)
+    runs = query_runs_since(since, project_id)
+    buckets = build_hourly_buckets(now, hours, terminal_items, runs)
+    samples = list_progress_samples(hours: hours, now: now)
+    active_cycles = active_cycles_progress(project_id, now)
+    recent_cycles = list_cycles(project_id: project_id, limit: 8)
+
+    %{
+      window_hours: hours,
+      observed_at: DateTime.to_iso8601(now),
+      hourly: buckets,
+      totals: %{
+        done: Enum.sum(Enum.map(buckets, & &1.done)),
+        retired: Enum.sum(Enum.map(buckets, & &1.retired)),
+        runs: Enum.sum(Enum.map(buckets, & &1.runs)),
+        ok_runs: Enum.sum(Enum.map(buckets, & &1.ok_runs)),
+        cost_usd: Float.round(Enum.sum(Enum.map(buckets, & &1.cost_usd)), 4)
+      },
+      samples: samples,
+      active_cycles: active_cycles,
+      recent_cycles: recent_cycles
+    }
+  end
+
+  defp existing_lease_artifact(lease_id, sha256) when is_binary(lease_id) and is_binary(sha256) do
+    from(a in Artifact, where: a.lease_id == ^lease_id and a.sha256 == ^sha256, limit: 1)
+    |> Repo.one()
+  end
+
+  defp existing_lease_artifact(_, _), do: nil
+
+  defp maybe_exclude_redacted(query, true) do
+    from([a, p, _w] in query, where: is_nil(p.id) or p.redact == false)
+  end
+
+  defp maybe_exclude_redacted(query, _), do: query
+
+  defp filter_artifact_opt(query, _field, nil), do: query
+  defp filter_artifact_opt(query, _field, ""), do: query
+  defp filter_artifact_opt(query, :project_id, val), do: from([a, _p, _w] in query, where: a.project_id == ^val)
+  defp filter_artifact_opt(query, :work_item_id, val), do: from([a, _p, _w] in query, where: a.work_item_id == ^val)
+  defp filter_artifact_opt(query, :cycle_id, val), do: from([a, _p, _w] in query, where: a.cycle_id == ^val)
+  defp filter_artifact_opt(query, :node_id, val), do: from([a, _p, _w] in query, where: a.node_id == ^val)
+  defp filter_artifact_opt(query, :lease_id, val), do: from([a, _p, _w] in query, where: a.lease_id == ^val)
+
+  defp filter_artifact_opt(query, :work_item_key, val) do
+    upper = String.upcase(String.trim(to_string(val)))
+    from([_a, _p, w] in query, where: w.key == ^upper)
+  end
+
+  defp query_terminal_items_since(since, project_id) do
+    base =
+      from(w in WorkItem,
+        where: w.state in ["done", "retired"] and w.updated_at >= ^since,
+        select: %{state: w.state, updated_at: w.updated_at}
+      )
+
+    query = if is_binary(project_id) and project_id != "", do: from(w in base, where: w.project_id == ^project_id), else: base
+    Repo.all(query)
+  end
+
+  defp query_runs_since(since, project_id) do
+    base =
+      from(r in Run,
+        where: r.started_at >= ^since,
+        select: %{status: r.status, started_at: r.started_at, cost_micro: r.estimated_cost_usd_micro}
+      )
+
+    query = if is_binary(project_id) and project_id != "", do: from(r in base, where: r.project_id == ^project_id), else: base
+    Repo.all(query)
+  end
+
+  defp build_hourly_buckets(now, hours, terminal_items, runs) do
+    end_hour_unix = div(DateTime.to_unix(now, :second), 3600) * 3600
+    start_hour_unix = end_hour_unix - (hours - 1) * 3600
+
+    done_by_hr = count_by_hour(Enum.filter(terminal_items, &(&1.state == "done")), & &1.updated_at)
+    retired_by_hr = count_by_hour(Enum.filter(terminal_items, &(&1.state == "retired")), & &1.updated_at)
+    runs_by_hr = Enum.group_by(runs, &hour_floor(&1.started_at))
+
+    0..(hours - 1)
+    |> Enum.map_reduce(0, fn offset, cum_done ->
+      hr = start_hour_unix + offset * 3600
+      done = Map.get(done_by_hr, hr, 0)
+      retired = Map.get(retired_by_hr, hr, 0)
+      hr_runs = Map.get(runs_by_hr, hr, [])
+      ok_runs = Enum.count(hr_runs, &(&1.status == "ok"))
+      cost_usd = Float.round(Enum.sum(Enum.map(hr_runs, & &1.cost_micro)) / 1_000_000, 4)
+      next_cum = cum_done + done
+      dt = DateTime.from_unix!(hr, :second)
+
+      bucket = %{
+        hour: DateTime.to_iso8601(dt),
+        label: Calendar.strftime(dt, "%H:00"),
+        done: done,
+        retired: retired,
+        runs: length(hr_runs),
+        ok_runs: ok_runs,
+        cost_usd: cost_usd,
+        cumulative_done: next_cum
+      }
+
+      {bucket, next_cum}
+    end)
+    |> elem(0)
+  end
+
+  defp count_by_hour(rows, dt_fun) do
+    Enum.frequencies_by(rows, fn row -> hour_floor(dt_fun.(row)) end)
+  end
+
+  defp hour_floor(%DateTime{} = dt), do: div(DateTime.to_unix(dt, :second), 3600) * 3600
+  defp hour_floor(_), do: 0
+
+  defp active_cycles_progress(project_id, now) do
+    base =
+      from(c in Cycle,
+        where: c.state in ["report_card", "executing"],
+        order_by: [desc: c.cycle_number],
+        preload: [:report_card]
+      )
+
+    query = if is_binary(project_id) and project_id != "", do: from(c in base, where: c.project_id == ^project_id), else: base
+
+    query
+    |> Repo.all()
+    |> Enum.map(fn cycle ->
+      items = list_cycle_work_items(cycle.id)
+      counts = Enum.frequencies_by(items, & &1.state)
+      total = max(length(items), cycle.target_batch_size || 0)
+      done = Map.get(counts, "done", 0)
+      retired = Map.get(counts, "retired", 0)
+      terminal = done + retired
+      pct = if total > 0, do: Float.round(terminal * 100.0 / total, 1), else: 0.0
+      remaining_sec = if cycle.deadline_at, do: max(DateTime.diff(cycle.deadline_at, now, :second), 0), else: nil
+
+      %{
+        id: cycle.id,
+        project_id: cycle.project_id,
+        cycle_number: cycle.cycle_number,
+        state: cycle.state,
+        total: total,
+        done: done,
+        verifying: Map.get(counts, "verifying", 0),
+        in_progress: Map.get(counts, "in_progress", 0),
+        ready: Map.get(counts, "ready", 0),
+        retired: retired,
+        progress_pct: pct,
+        deadline_remaining_sec: remaining_sec
+      }
+    end)
+  end
+
+  defp clamp_range(val, min_v, max_v) when is_integer(val), do: val |> max(min_v) |> min(max_v)
+  defp clamp_range(_, min_v, _max_v), do: min_v
 
   defp attach_initial_dependencies!(_item, []), do: :ok
 

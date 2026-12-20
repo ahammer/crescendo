@@ -21,6 +21,8 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
           locks: %{optional(String.t()) => pos_integer()},
           held_locks: %{optional(String.t()) => MapSet.t(String.t())},
           providers: map(),
+          disk: map() | nil,
+          disk_pressure: :ok | :soft | :hard,
           active_leases: MapSet.t(String.t()),
           status: :online | :draining | :offline,
           workspace_root: Path.t() | nil,
@@ -41,6 +43,18 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
   @doc "Updates a node's heartbeat metadata."
   @spec heartbeat(String.t(), map(), GenServer.server()) :: :ok
   def heartbeat(node_id, payload, server \\ __MODULE__), do: GenServer.cast(server, {:heartbeat, node_id, payload})
+
+  @doc "Updates a node's observed disk snapshot and computed watermark pressure (`:ok | :soft | :hard`)."
+  @spec update_node_disk(String.t(), map() | nil, :ok | :soft | :hard, GenServer.server()) :: :ok
+  def update_node_disk(node_id, disk, pressure, server \\ __MODULE__) do
+    GenServer.cast(server, {:update_disk, node_id, disk, pressure})
+  end
+
+  @doc "Broadcasts a protocol frame to all online remote WebSocket workers."
+  @spec broadcast_frame(String.t(), map(), GenServer.server()) :: non_neg_integer()
+  def broadcast_frame(type, payload, server \\ __MODULE__) when is_binary(type) and is_map(payload) do
+    GenServer.call(server, {:broadcast_frame, type, payload})
+  end
 
   @doc "Marks a node draining (no new leases assigned) or online again."
   @spec set_drain(String.t(), boolean(), GenServer.server()) :: {:ok, node_info()} | {:error, :not_found}
@@ -138,6 +152,22 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
     {:reply, Map.get(state.nodes, node_id), state}
   end
 
+  def handle_call({:broadcast_frame, type, payload}, _from, state) do
+    sent =
+      state.nodes
+      |> Map.values()
+      |> Enum.count(fn node ->
+        if node.transport == :websocket and node.status != :offline and is_pid(node.socket_pid) do
+          send(node.socket_pid, {:cluster_send, type, payload})
+          true
+        else
+          false
+        end
+      end)
+
+    {:reply, sent, state}
+  end
+
   @impl true
   def handle_cast({:heartbeat, node_id, payload}, state) do
     case Map.get(state.nodes, node_id) do
@@ -145,12 +175,28 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
         {:noreply, state}
 
       node ->
+        disk = Map.get(payload, "disk", node.disk)
+        pressure = evaluate_disk_pressure(disk, node.disk_pressure)
+
         updated = %{
           node
           | providers: payload["providers"] || node.providers,
+            disk: disk,
+            disk_pressure: pressure,
             last_seen_at: DateTime.utc_now()
         }
 
+        {:noreply, put_in(state.nodes[node_id], updated)}
+    end
+  end
+
+  def handle_cast({:update_disk, node_id, disk, pressure}, state) do
+    case Map.get(state.nodes, node_id) do
+      nil ->
+        {:noreply, state}
+
+      node ->
+        updated = %{node | disk: disk, disk_pressure: pressure}
         {:noreply, put_in(state.nodes[node_id], updated)}
     end
   end
@@ -206,6 +252,8 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
       locks: normalize_locks(field(attrs, :locks, %{})),
       held_locks: (existing && existing.held_locks) || %{},
       providers: field(attrs, :providers, %{}),
+      disk: field(attrs, :disk, existing && existing.disk),
+      disk_pressure: evaluate_disk_pressure(field(attrs, :disk, existing && existing.disk), (existing && existing.disk_pressure) || :ok),
       active_leases: (existing && existing.active_leases) || MapSet.new(),
       status: if(field(attrs, :draining, false), do: :draining, else: :online),
       workspace_root: field(attrs, :workspace_root, nil),
@@ -246,4 +294,43 @@ defmodule CrescendoMaster.Cluster.NodeRegistry do
   defp release_locks(held_locks, lease_id) do
     Map.new(held_locks, fn {k, set} -> {k, MapSet.delete(set, lease_id)} end)
   end
+
+  defp evaluate_disk_pressure(nil, _prev), do: :ok
+
+  defp evaluate_disk_pressure(disk, prev) when is_map(disk) do
+    cfg =
+      case Application.get_env(:crescendo_master, :service_config) do
+        %{hygiene: h} when is_map(h) -> h
+        _ -> CrescendoMaster.Config.default_hygiene()
+      end
+
+    free_bytes = disk["free_bytes"] || disk[:free_bytes]
+    used_pct = disk["used_percent"] || disk[:used_percent]
+    classify_pressure(free_bytes, used_pct, cfg, prev)
+  end
+
+  defp classify_pressure(free_bytes, used_pct, cfg, prev)
+       when is_number(free_bytes) and is_number(used_pct) do
+    free_gb = free_bytes / 1_073_741_824
+    hard_free = cfg.hard_free_gb
+    hard_pct = cfg.hard_used_percent
+    soft_free = cfg.soft_free_gb
+    soft_pct = cfg.soft_used_percent
+
+    cond do
+      free_gb < hard_free or used_pct >= hard_pct ->
+        :hard
+
+      prev == :hard and (free_gb < hard_free + 5.0 or used_pct > hard_pct - 2.0) ->
+        :hard
+
+      free_gb < soft_free or used_pct >= soft_pct ->
+        :soft
+
+      true ->
+        :ok
+    end
+  end
+
+  defp classify_pressure(_, _, _, _), do: :ok
 end

@@ -63,9 +63,14 @@ defmodule CrescendoMaster.Cluster.ControlPlug do
   defp dispatch(%{method: "PUT", path_info: ["cluster", "artifacts", lease_id, name]} = conn, _peer_cn, opts) do
     lm = Keyword.get(opts, :lease_manager, LeaseManager)
 
+    meta = %{
+      "rel_path" => List.first(get_req_header(conn, "x-crescendo-rel-path")),
+      "captured_at" => List.first(get_req_header(conn, "x-crescendo-captured-at"))
+    }
+
     case read_body(conn, length: 16_777_216) do
       {:ok, body, conn} ->
-        case LeaseManager.store_artifact(lease_id, name, body, lm) do
+        case LeaseManager.store_artifact_with_meta(lease_id, name, body, meta, lm) do
           {:ok, _path} ->
             conn |> put_resp_content_type("application/json") |> send_resp(201, Jason.encode!(%{"ok" => true}))
 

@@ -13,7 +13,7 @@ defmodule CrescendoMaster.Runtime do
   require Logger
 
   alias CrescendoCore.Cluster.TLS
-  alias CrescendoMaster.{Board, Governor, Orchestrator, QuotaProbe, Repo}
+  alias CrescendoMaster.{Board, DiskHygiene, Governor, Orchestrator, QuotaProbe, Repo}
   alias CrescendoMaster.Cluster.{ControlPlug, LeaseManager, NodeRegistry}
   alias CrescendoWorker.HealthProbe
 
@@ -59,6 +59,7 @@ defmodule CrescendoMaster.Runtime do
          disabled_pools: disabled_pools(config.providers)},
         {Governor, projects: config.projects, slots: config.cluster.local_worker.slots, quiet_windows: config.quiet_windows},
         {Orchestrator, state_root: config.state_root},
+        {DiskHygiene, config: config},
         CrescendoMasterWeb.Endpoint
       ] ++ cluster_children
 
@@ -77,8 +78,8 @@ defmodule CrescendoMaster.Runtime do
   defp register_local_worker(%{cluster: %{local_worker: %{enabled: true} = lw}} = config) do
     # Wait briefly for NodeRegistry to finish starting in supervisor order
     wait_for_process(NodeRegistry, 20)
-    probe = HealthProbe.probe(config.providers)
     File.mkdir_p!(lw.workspace_root)
+    probe = HealthProbe.probe(config.providers, workspace_root: lw.workspace_root)
 
     {:ok, _} =
       NodeRegistry.register_node(%{
@@ -92,6 +93,7 @@ defmodule CrescendoMaster.Runtime do
         capabilities: Enum.uniq(lw.capabilities ++ [probe["os"], probe["arch"]]),
         locks: lw.locks,
         providers: probe["providers"],
+        disk: probe["disk"],
         workspace_root: lw.workspace_root,
         providers_cfg: config.providers
       })

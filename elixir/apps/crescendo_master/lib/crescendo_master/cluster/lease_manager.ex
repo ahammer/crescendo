@@ -14,10 +14,13 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
   use GenServer
   require Logger
 
+  alias CrescendoCore.DiskStats
+  alias CrescendoMaster.Board
   alias CrescendoMaster.Cluster.NodeRegistry
   alias CrescendoWorker.Executor
 
   @default_grace_ms 60_000
+  @default_artifact_ttl_hours 48
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -57,7 +60,14 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
   @doc "Stores an artifact uploaded for an active lease."
   @spec store_artifact(String.t(), String.t(), binary(), GenServer.server()) :: {:ok, Path.t()} | {:error, term()}
   def store_artifact(lease_id, name, bytes, server \\ __MODULE__) do
-    GenServer.call(server, {:store_artifact, lease_id, name, bytes})
+    store_artifact_with_meta(lease_id, name, bytes, %{}, server)
+  end
+
+  @doc "Stores an artifact with optional metadata (`rel_path`, `captured_at`) and persists image artifacts for 48h."
+  @spec store_artifact_with_meta(String.t(), String.t(), binary(), map(), GenServer.server()) ::
+          {:ok, Path.t()} | {:error, term()}
+  def store_artifact_with_meta(lease_id, name, bytes, meta, server \\ __MODULE__) do
+    GenServer.call(server, {:store_artifact, lease_id, name, bytes, meta || %{}})
   end
 
   @doc "Lists all currently tracked leases."
@@ -91,12 +101,20 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
         lease = %{
           lease_id: lease_id,
           node_id: node_id,
+          node_os: node.os,
           owner_pid: owner_pid,
           local_pid: local_pid,
           status: :running,
           phase: "assigned",
           grace_timer: nil,
           artifacts: [],
+          artifact_hashes: MapSet.new(),
+          project_id: task["project_id"],
+          work_item_key: task["work_item_key"] || task["work_item"],
+          work_item_id: task["work_item_id"],
+          run_id: task["run_id"],
+          run_uid: task["run_uid"],
+          source_kind: task["source_kind"] || "lease",
           started_at: DateTime.utc_now()
         }
 
@@ -130,23 +148,13 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
     {:reply, {accepted, to_cancel}, %{state | leases: next_leases}}
   end
 
-  def handle_call({:store_artifact, lease_id, name, bytes}, _from, state) do
+  def handle_call({:store_artifact, lease_id, name, bytes, meta}, _from, state) do
     case Map.get(state.leases, lease_id) do
       nil ->
         {:reply, {:error, :unknown_lease}, state}
 
       lease ->
-        safe_name = name |> Path.basename() |> String.replace(~r/[^A-Za-z0-9._-]+/, "_")
-        dir = Path.join(state.artifacts_root, lease_id)
-        dest = Path.join(dir, safe_name)
-
-        with :ok <- File.mkdir_p(dir),
-             :ok <- File.write(dest, bytes) do
-          updated = %{lease | artifacts: Enum.uniq([safe_name | lease.artifacts])}
-          {:reply, {:ok, dest}, put_in(state.leases[lease_id], updated)}
-        else
-          {:error, reason} -> {:reply, {:error, reason}, state}
-        end
+        persist_lease_artifact(lease_id, lease, name, bytes, meta, state)
     end
   end
 
@@ -233,11 +241,22 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
   defp start_execution(%{transport: :local} = node, task, state) do
     mgr = self()
     ws_root = node.workspace_root || Path.join(System.tmp_dir!(), "crescendo_local_ws")
+    lease_id = task["lease_id"]
+
+    on_artifact = fn entry ->
+      meta = %{
+        "rel_path" => entry.rel_path,
+        "captured_at" => entry.captured_at
+      }
+
+      _ = store_artifact_with_meta(lease_id, entry.filename, entry.bytes, meta, mgr)
+      :ok
+    end
 
     {:ok, pid} =
       Task.Supervisor.start_child(state.task_sup, fn ->
         emit = fn type, payload -> GenServer.cast(mgr, {:worker_frame, node.node_id, type, payload}) end
-        Executor.run_task(task, ws_root, emit, providers: node.providers_cfg)
+        Executor.run_task(task, ws_root, emit, providers: node.providers_cfg, on_artifact: on_artifact)
       end)
 
     pid
@@ -246,5 +265,132 @@ defmodule CrescendoMaster.Cluster.LeaseManager do
   defp start_execution(%{transport: :websocket, socket_pid: pid}, task, _state) when is_pid(pid) do
     send(pid, {:cluster_send, "task.assign", task})
     nil
+  end
+
+  defp persist_lease_artifact(lease_id, lease, name, bytes, meta, state) do
+    safe_name = name |> Path.basename() |> String.replace(~r/[^A-Za-z0-9._-]+/, "_")
+    sha256 = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+
+    if MapSet.member?(lease.artifact_hashes, sha256) do
+      {:reply, {:ok, Path.join([state.artifacts_root, lease_id, safe_name])}, state}
+    else
+      write_and_index_artifact(lease_id, lease, safe_name, bytes, sha256, meta, state)
+    end
+  end
+
+  defp write_and_index_artifact(lease_id, lease, safe_name, bytes, sha256, meta, state) do
+    uid = "art_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    dir = Path.join(state.artifacts_root, lease_id)
+
+    case DiskStats.image_content_type(safe_name, bytes) do
+      {:ok, content_type} ->
+        storage_rel = Path.join(lease_id, "#{uid}_#{safe_name}")
+        dest = Path.join(state.artifacts_root, storage_rel)
+
+        with :ok <- File.mkdir_p(dir),
+             :ok <- File.write(dest, bytes) do
+          record_image_artifact(uid, lease, safe_name, storage_rel, content_type, byte_size(bytes), sha256, meta)
+
+          updated = %{
+            lease
+            | artifacts: Enum.uniq([safe_name | lease.artifacts]),
+              artifact_hashes: MapSet.put(lease.artifact_hashes, sha256)
+          }
+
+          {:reply, {:ok, dest}, put_in(state.leases[lease_id], updated)}
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
+
+      :error ->
+        dest = Path.join(dir, safe_name)
+
+        with :ok <- File.mkdir_p(dir),
+             :ok <- File.write(dest, bytes) do
+          updated = %{
+            lease
+            | artifacts: Enum.uniq([safe_name | lease.artifacts]),
+              artifact_hashes: MapSet.put(lease.artifact_hashes, sha256)
+          }
+
+          {:reply, {:ok, dest}, put_in(state.leases[lease_id], updated)}
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
+  defp record_image_artifact(uid, lease, filename, storage_rel, content_type, byte_size, sha256, meta) do
+    now = DateTime.utc_now()
+    captured_at = parse_captured_at(meta["captured_at"] || meta[:captured_at], now)
+    ttl_hours = configured_retention_hours()
+    expires_at = DateTime.add(captured_at, ttl_hours * 3600, :second)
+    {work_item_id, project_id} = resolve_artifact_owner(lease)
+
+    attrs = %{
+      uid: uid,
+      project_id: project_id,
+      work_item_id: work_item_id,
+      run_id: lease.run_id,
+      lease_id: lease.lease_id,
+      node_id: lease.node_id,
+      node_os: lease.node_os || "linux",
+      source_kind: lease.source_kind || "lease",
+      filename: filename,
+      rel_path: to_string(meta["rel_path"] || meta[:rel_path] || filename),
+      content_type: content_type,
+      byte_size: byte_size,
+      storage_path: storage_rel,
+      sha256: sha256,
+      captured_at: captured_at,
+      expires_at: expires_at
+    }
+
+    if Process.whereis(CrescendoMaster.Repo) do
+      case Board.record_artifact(attrs) do
+        {:ok, art} -> broadcast_artifact_captured(art.uid)
+        {:error, _} -> :ok
+      end
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp resolve_artifact_owner(lease) do
+    cond do
+      is_integer(lease.work_item_id) ->
+        {lease.work_item_id, lease.project_id}
+
+      is_binary(lease.work_item_key) and Process.whereis(CrescendoMaster.Repo) != nil ->
+        case Board.get_work_item(lease.work_item_key) do
+          %{id: wid, project_id: pid} -> {wid, lease.project_id || pid}
+          nil -> {nil, lease.project_id}
+        end
+
+      true ->
+        {nil, lease.project_id}
+    end
+  end
+
+  defp parse_captured_at(iso, fallback) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _} -> dt
+      _ -> fallback
+    end
+  end
+
+  defp parse_captured_at(_, fallback), do: fallback
+
+  defp configured_retention_hours do
+    case Application.get_env(:crescendo_master, :service_config) do
+      %{hygiene: %{retention_hours: h}} when is_integer(h) and h > 0 -> h
+      _ -> @default_artifact_ttl_hours
+    end
+  end
+
+  defp broadcast_artifact_captured(uid) do
+    if Process.whereis(CrescendoMaster.PubSub) do
+      Phoenix.PubSub.broadcast(CrescendoMaster.PubSub, "crescendo:updates", {:artifact_captured, uid})
+    end
   end
 end

@@ -17,7 +17,20 @@ defmodule CrescendoMaster.Orchestrator do
   require Logger
 
   alias CrescendoCore.Runtime.ProcessControl
-  alias CrescendoMaster.{AutopilotRunner, Board, GitHubPR, Governor, QuotaProbe, ReportCardRunner, Reviewer, ReviewPolicy, Triage}
+
+  alias CrescendoMaster.{
+    AutopilotRunner,
+    Board,
+    DiskHygiene,
+    GitHubPR,
+    Governor,
+    QuotaProbe,
+    ReportCardRunner,
+    Reviewer,
+    ReviewPolicy,
+    Triage
+  }
+
   alias CrescendoMaster.Cluster.{FanOut, LeaseManager, NodeRegistry}
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.WorkItem
@@ -198,6 +211,7 @@ defmodule CrescendoMaster.Orchestrator do
         {:closed, cycle} ->
           Logger.info("Closed Cycle ##{cycle.cycle_number} for #{project.id} (#{cycle.state}: #{cycle.close_reason})")
           state = cancel_project_leases(state, project.id, "cycle_#{cycle.state}")
+          DiskHygiene.run_cycle_hygiene(project.id)
           broadcast({:board_updated, project.id})
           state
 
@@ -445,7 +459,7 @@ defmodule CrescendoMaster.Orchestrator do
                transcript_path: transcript_path
              }),
            slot = allocate_slot(state.active_leases, get_in(item.metadata || %{}, ["slot"])),
-           task = build_delivery_task(project, item, route, slot),
+           task = build_delivery_task(project, item, route, slot, run),
            {:ok, lease_id} <- LeaseManager.dispatch(node.node_id, task, self(), server: state.lease_manager) do
         {:ok, _} =
           Board.update_work_item(item, %{
@@ -566,6 +580,7 @@ defmodule CrescendoMaster.Orchestrator do
   defp land_local_delivery(item, meta, _head_sha, _next_meta) do
     {:ok, updated} = Board.update_work_item(item, %{state: "done"})
     _ = Board.append_workpad(updated, "Completed on #{meta.node_id} by #{meta.route.provider}/#{meta.route.model}.")
+    DiskHygiene.reclaim_work_item_workspaces(updated)
   end
 
   defp land_github_pr_delivery(item, project, meta, payload, workspace, structured, next_meta) do
@@ -717,6 +732,8 @@ defmodule CrescendoMaster.Orchestrator do
       if project = Board.get_project(item.project_id) do
         ReportCardRunner.close_retired_pr(project, retired, reason)
       end
+
+      DiskHygiene.reclaim_work_item_workspaces(retired)
     else
       _ = Board.update_work_item(item, %{state: "ready"})
 
@@ -927,6 +944,7 @@ defmodule CrescendoMaster.Orchestrator do
                 "Verified & approved (#{info.approvals} review(s), skipped_os=#{inspect(info.skipped_platforms)}); marked done."
               )
 
+            DiskHygiene.reclaim_work_item_workspaces(updated)
             {:ok, %{decision: :merged, info: info, matrix: matrix_res, reviews: reviews}}
 
           {:error, reason} ->
@@ -1040,7 +1058,7 @@ defmodule CrescendoMaster.Orchestrator do
     end
   end
 
-  defp build_delivery_task(project, item, route, slot) do
+  defp build_delivery_task(project, item, route, slot, run) do
     branch = branch_name_for(item)
     cfg = project.config_json || %{}
     local_mode? = cfg["delivery_mode"] == "local_branch"
@@ -1088,6 +1106,12 @@ defmodule CrescendoMaster.Orchestrator do
     %{
       "kind" => "agent",
       "work_item" => item.key,
+      "work_item_key" => item.key,
+      "work_item_id" => item.id,
+      "project_id" => project.id,
+      "run_id" => run.id,
+      "run_uid" => run.run_uid,
+      "source_kind" => "delivery",
       "workspace_key" => "#{project.id}_#{item.key}",
       "hooks" => hooks,
       "env" => proj_env,
@@ -1199,6 +1223,7 @@ defmodule CrescendoMaster.Orchestrator do
     |> Map.new(fn {k, v} ->
       {k, String.replace(to_string(v), "${CRESCENDO_SLOT}", slot_str)}
     end)
+    |> Map.put_new("CARGO_INCREMENTAL", "0")
     |> Map.put("CRESCENDO_SLOT", slot_str)
   end
 

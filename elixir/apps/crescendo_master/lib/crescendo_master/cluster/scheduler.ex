@@ -40,6 +40,7 @@ defmodule CrescendoMaster.Cluster.Scheduler do
     available =
       Enum.filter(matching_topology, fn node ->
         node.status == :online and
+          Map.get(node, :disk_pressure, :ok) != :hard and
           MapSet.size(node.active_leases) < node.slots and
           locks_free?(node, locks) and
           quiet_admitted?(node, quiet_task?, Map.get(quiet_windows, node.node_id), now)
@@ -50,7 +51,11 @@ defmodule CrescendoMaster.Cluster.Scheduler do
         {:wait, "no cluster node matches platform=#{platform} capabilities=#{inspect(capabilities)} provider=#{inspect(provider)}"}
 
       {_, []} ->
-        {:wait, "matching #{platform} node(s) currently busy, offline, draining, or in quiet window"}
+        if Enum.any?(matching_topology, &(Map.get(&1, :disk_pressure, :ok) == :hard)) do
+          {:wait, "matching #{platform} node(s) paused due to hard disk watermark"}
+        else
+          {:wait, "matching #{platform} node(s) currently busy, offline, draining, or in quiet window"}
+        end
 
       {_, candidates} ->
         chosen =

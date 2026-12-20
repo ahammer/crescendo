@@ -4,11 +4,12 @@ defmodule CrescendoWorker.HealthProbe do
   so workers accurately advertise their live capabilities to the Linux Master.
   """
 
+  alias CrescendoCore.DiskStats
   alias CrescendoCore.Runtime.{ProcessControl, Provider}
 
-  @doc "Probes local OS, arch, hostname, and configured provider CLI availability."
-  @spec probe(map()) :: map()
-  def probe(providers_cfg \\ %{}) when is_map(providers_cfg) do
+  @doc "Probes local OS, arch, hostname, disk usage, and configured provider CLI availability."
+  @spec probe(map(), keyword()) :: map()
+  def probe(providers_cfg \\ %{}, opts \\ []) when is_map(providers_cfg) do
     {:ok, hostname} = :inet.gethostname()
 
     providers =
@@ -32,11 +33,30 @@ defmodule CrescendoWorker.HealthProbe do
         {key, status}
       end
 
+    disk_path = Keyword.get(opts, :workspace_root) || System.tmp_dir!()
+
+    disk =
+      case DiskStats.stat_path(disk_path) do
+        {:ok, info} ->
+          %{
+            "mount" => info.mount,
+            "total_bytes" => info.total_bytes,
+            "used_bytes" => info.used_bytes,
+            "free_bytes" => info.free_bytes,
+            "used_percent" => info.used_percent,
+            "observed_at" => info.observed_at
+          }
+
+        {:error, _} ->
+          nil
+      end
+
     %{
       "os" => Atom.to_string(ProcessControl.platform()),
       "arch" => ProcessControl.arch(),
       "hostname" => to_string(hostname),
       "providers" => providers,
+      "disk" => disk,
       "git_available" => ProcessControl.resolve_executable("git") != nil,
       "gh_available" => ProcessControl.resolve_executable("gh") != nil
     }
