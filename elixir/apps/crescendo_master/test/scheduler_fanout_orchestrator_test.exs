@@ -173,4 +173,102 @@ defmodule CrescendoMaster.SchedulerFanOutOrchestratorTest do
     Governor.release("demo", "CR-1", gov)
     assert Governor.snapshot(gov).draining == false
   end
+
+  test "FanOut waits for an online-but-busy Linux node to free a slot while skipping offline macOS immediately" do
+    tmp = Path.join(System.tmp_dir!(), "crescendo_fanout_wait_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    reg = start_supervised!({NodeRegistry, name: :"reg_wait_#{System.unique_integer([:positive])}"})
+    lm = start_supervised!({LeaseManager, name: :"lm_wait_#{System.unique_integer([:positive])}", registry: reg})
+
+    {:ok, _} =
+      NodeRegistry.register_node(
+        %{
+          node_id: "linux-busy",
+          transport: :local,
+          os: "linux",
+          slots: 1,
+          priority: 100,
+          capabilities: ["linux"],
+          workspace_root: tmp
+        },
+        reg
+      )
+
+    # Occupy the only slot on linux-busy, then release it after 60ms
+    {:ok, _} = NodeRegistry.reserve_slot("linux-busy", "busy-lease-1", [], reg)
+
+    Task.start(fn ->
+      Process.sleep(60)
+      NodeRegistry.release_slot("linux-busy", "busy-lease-1", reg)
+    end)
+
+    {:ok, project} =
+      Board.upsert_project(%{
+        id: "wait-proj",
+        name: "WaitProj",
+        repo_slug: "ahammer/wait-proj",
+        autopilot_merge: true,
+        config_json: %{}
+      })
+
+    {:ok, item} =
+      Board.create_work_item(%{
+        project_id: project.id,
+        title: "Verify slot wait",
+        state: "verifying",
+        pr_head_sha: "abc12345"
+      })
+
+    targets = [
+      %{platform: "linux", command: "echo linux_waited_and_passed"},
+      %{platform: "macos", command: "echo mac_offline"}
+    ]
+
+    assert {:ok, res} =
+             FanOut.run_matrix(item, "abc12345", targets,
+               registry: reg,
+               lease_manager: lm,
+               slot_wait_ms: 2_000,
+               slot_poll_ms: 20
+             )
+
+    linux_res = Enum.find(res.results, &(&1.platform == "linux"))
+    mac_res = Enum.find(res.results, &(&1.platform == "macos"))
+    assert linux_res.status == "passed"
+    assert mac_res.status == "skipped_offline"
+  end
+
+  test "Orchestrator derives GPU locks and complexity-scaled delivery timeouts" do
+    project = %{
+      config_json: %{
+        "delivery" => %{"timeout_ms" => 1_800_000, "complex_timeout_ms" => 3_600_000}
+      }
+    }
+
+    cpu_item = %CrescendoMaster.Schema.WorkItem{
+      complexity: "standard",
+      category: "sandbox_ux_dx",
+      required_capabilities: []
+    }
+
+    gpu_item = %CrescendoMaster.Schema.WorkItem{
+      complexity: "standard",
+      category: "rendering_simulation",
+      required_capabilities: ["gpu", "vulkan"]
+    }
+
+    complex_cpu_item = %CrescendoMaster.Schema.WorkItem{
+      complexity: "complex",
+      category: "sandbox_ux_dx",
+      required_capabilities: []
+    }
+
+    assert Orchestrator.required_locks_for(cpu_item) == []
+    assert Orchestrator.required_locks_for(gpu_item) == ["gpu"]
+    assert Orchestrator.delivery_timeout_ms(project, cpu_item) == 1_800_000
+    assert Orchestrator.delivery_timeout_ms(project, gpu_item) == 3_600_000
+    assert Orchestrator.delivery_timeout_ms(project, complex_cpu_item) == 3_600_000
+  end
 end

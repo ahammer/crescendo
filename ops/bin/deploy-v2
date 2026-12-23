@@ -113,7 +113,6 @@ providers:
   claude:
     enabled: true
     command: claude
-    daily_budget_usd: 15
   codex:
     enabled: true
     command: codex

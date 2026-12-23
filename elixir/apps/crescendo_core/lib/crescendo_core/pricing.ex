@@ -13,6 +13,7 @@ defmodule CrescendoCore.Pricing do
     {"gemini-4-carbon", {1.25, 0.125, 5.00}},
     {"gemini-4-neon", {2.50, 0.25, 12.00}},
     {"claude-sonnet", {3.00, 0.30, 15.00}},
+    {"claude-opus-5-6", {4.00, 0.20, 20.00}},
     {"claude-opus", {15.00, 1.50, 75.00}},
     {"gpt-6-luna", {0.40, 0.04, 1.60}},
     {"gpt-6.1-terra", {1.50, 0.15, 6.00}},

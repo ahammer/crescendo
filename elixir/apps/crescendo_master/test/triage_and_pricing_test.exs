@@ -11,12 +11,16 @@ defmodule CrescendoMaster.TriageAndPricingTest do
     cost_orch_c = Pricing.estimate_micro_usd("gemini-pro-orchestrator", usage)
     cost_orch_n = Pricing.estimate_micro_usd("gemini-pro-orchestrator-neon", usage)
     cost_n = Pricing.estimate_micro_usd("gemini-4-neon-high", %{input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 10_000})
+    cost_opus56 = Pricing.estimate_micro_usd("claude-opus-5-6", usage)
+    cost_opus55 = Pricing.estimate_micro_usd("claude-opus-5-5", usage)
 
     assert cost_h > 0
     assert cost_he > cost_h
     assert cost_orch_c > cost_he
     assert cost_orch_n > cost_orch_c
     assert cost_n > cost_orch_n
+    assert cost_opus56 == 410_000
+    assert cost_opus55 > cost_opus56
   end
 
   test "Triage classifies routine item with single AGY call and escalates complex item to 3-model Council" do

@@ -24,6 +24,7 @@ defmodule CrescendoMaster.ReportCardRunner do
     correctness_tests
     sandbox_ux_dx
     rendering_simulation
+    showcase_games
     architecture_modularization
     debt_cruft
   )
@@ -110,6 +111,8 @@ defmodule CrescendoMaster.ReportCardRunner do
       cooldown_cycles: clamp_int(raw["cooldown_cycles"], 2, 0, 10),
       max_per_category: clamp_int(raw["max_per_category"], 3, 1, 20),
       category_caps: normalize_category_caps(raw["category_caps"] || %{"architecture_modularization" => 2}),
+      focus: normalize_optional_string(raw["focus"]),
+      context_docs: normalize_context_docs(raw["context_docs"]),
       publish_path: to_string(raw["publish_path"] || "docs/project-report-card.md"),
       publish_to_main: Map.get(raw, "publish_to_main", true) == true,
       publish_check_command: raw["publish_check_command"],
@@ -621,6 +624,7 @@ defmodule CrescendoMaster.ReportCardRunner do
             {:ok, out}
 
           {:ok, %{status: status, error: err}, _} ->
+            if status == :rate_limited, do: safe_record_rate_limit(route.pool_id)
             {:error, {:report_card_turn_failed, route.provider, status, err}}
 
           {:error, reason} ->
@@ -873,24 +877,30 @@ defmodule CrescendoMaster.ReportCardRunner do
     open_prs_md = format_open_prs_md(open_prs)
     recent_done_md = format_recent_done_md(existing_items)
 
-    charter = read_excerpt(Path.join(workspace, "docs/charter.md"), 3_000)
+    charter = read_excerpt(Path.join(workspace, "docs/charter.md"), 3_500)
     current_rc = read_excerpt(Path.join(workspace, cfg.publish_path), 4_000)
     roadmap = read_excerpt(Path.join(workspace, "docs/engine/performance-roadmap.md"), 3_000)
     bottlenecks = read_excerpt(Path.join(workspace, "docs/development/bottlenecks.md"), 3_000)
+    focus_section = format_focus_section(cfg.focus)
+    caps_md = format_category_caps_md(cfg)
+    extra_docs_md = format_context_docs_md(workspace, cfg.context_docs)
 
     """
     You are the Crescendo v2 Live Report Card & Cycle Planning Agent for `#{project.name}` (`#{project.repo_slug}`, Cycle ##{cycle.cycle_number}, `main` SHA `#{source_sha || "HEAD"}`).
-
+    #{focus_section}
     ## Mission & Strict Rules
-    1. Assess the project's REAL release quality from the freshly executed Live Probes below (GPU/Vulkan, headless Sandbox renders, performance benchmarks, scenarios, docs/contracts/graph lint, compiler warnings, ignored tests) alongside the charter, roadmap, bottlenecks, and prior cycle outcomes.
+    1. Assess the project's REAL release quality from the freshly executed Live Probes below (GPU/Vulkan, headless Sandbox renders, MCP/continuity rehearsals, performance benchmarks, scenarios, docs/contracts/graph lint, compiler warnings, ignored tests) alongside the charter, roadmap, bottlenecks, and extra context documents below.
     2. Produce an updated `report_card_markdown` for `#{cfg.publish_path}` that preserves its canonical structure, records the observed Cycle ##{cycle.cycle_number} SHA (`#{source_sha || "HEAD"}`), real probe outcomes, regressions/improvements, and open gaps. Do NOT invent measurements or link non-existent repo files (only link files that already exist in the repo!).
-    3. Propose **#{cfg.batch_size}** to **#{cfg.batch_size + 4}** **FLAT, INDEPENDENT** engineering work items (extra candidates allow portfolio caps and disjoint-path filtering to still fill the full **#{cfg.batch_size}**-item batch) that repay a **WIDE RANGE OF DEBT**:
+    3. Propose **up to #{cfg.batch_size + 2}** **FLAT, INDEPENDENT** engineering work items so the engine selects **up to #{cfg.batch_size}** high-impact items (quality and product impact beat hitting the ceiling—do NOT pad the batch with filler):
        - ZERO intra-cycle dependencies: every item must merge independently onto `main` in parallel.
        - DISJOINT file ownership: list concrete `touched_paths` for each item so no two items in this cycle touch the same files.
        - ENFORCED PORTFOLIO MIX across categories `#{inspect(@categories)}`:
-         * `architecture_modularization` is HARD-CAPPED at **#{Map.get(cfg.category_caps, "architecture_modularization", 2)}** items max per cycle!
+         * Per-category caps: #{caps_md}
          * No single category may exceed **#{cfg.max_per_category}** items.
-         * Prioritize real red/yellow live-probe failures first (e.g. `docs check` failures, `graphs lint` errors/advisories, compiler warnings, failing scenarios, performance bottlenecks, Sandbox UX/diagnostics/MCP debt, ignored tests, dead code/cruft).
+         * Prioritize real `red`/`yellow` release blockers, user-visible Sandbox release/approachability improvements, bar-raising showcase game upgrades (`showcase_games`), and measured active-play performance wins first.
+       - IMPACT & ANTI-BUSYWORK BAR:
+         * Do NOT propose serial single-variant micro-tests (e.g., one wrapped-edge variant per PR), repetitive error-message-only tweaks, or pure test-file splits unless directly unblocking a `red`/`yellow` criterion (batch related small fixes into one substantive change instead).
+         * Limit pure measurement/investigation reports to at most 1 per cycle, and only when no actionable measured win is ready to implement.
        - COOLDOWN: do NOT re-propose any retired item listed in the Cooldown section unless you explicitly shrink/decompose its scope and explain why in `re_scoped_reason`.
        - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size, 8), 25)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
 
@@ -919,7 +929,7 @@ defmodule CrescendoMaster.ReportCardRunner do
     #{roadmap}
 
     ## Bottlenecks (`docs/development/bottlenecks.md` excerpt)
-    #{bottlenecks}
+    #{bottlenecks}#{extra_docs_md}
     """
   end
 
@@ -1016,6 +1026,62 @@ defmodule CrescendoMaster.ReportCardRunner do
 
   defp normalize_category_caps(_), do: %{}
 
+  defp normalize_optional_string(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_optional_string(_), do: nil
+
+  defp normalize_context_docs(list) when is_list(list) do
+    list
+    |> Enum.flat_map(fn
+      %{} = doc ->
+        path = to_string(doc["path"] || doc[:path] || "") |> String.trim()
+        label = to_string(doc["label"] || doc[:label] || path) |> String.trim()
+        max_chars = clamp_int(doc["max_chars"] || doc[:max_chars], 3_000, 500, 12_000)
+        if path != "", do: [%{path: path, label: label, max_chars: max_chars}], else: []
+
+      path when is_binary(path) ->
+        trimmed = String.trim(path)
+        if trimmed != "", do: [%{path: trimmed, label: trimmed, max_chars: 3_000}], else: []
+
+      _ ->
+        []
+    end)
+  end
+
+  defp normalize_context_docs(_), do: []
+
+  defp format_focus_section(nil), do: ""
+
+  defp format_focus_section(focus) do
+    "\n    ## Project Focus & Strategic Priorities\n    #{focus}\n"
+  end
+
+  defp format_category_caps_md(cfg) do
+    caps = cfg.category_caps || %{}
+
+    if map_size(caps) == 0 do
+      "none beyond default max (#{cfg.max_per_category})"
+    else
+      caps
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map_join(", ", fn {cat, cap} -> "`#{cat}` <= #{cap}" end)
+    end
+  end
+
+  defp format_context_docs_md(_workspace, []), do: ""
+
+  defp format_context_docs_md(workspace, docs) do
+    Enum.map_join(docs, "", fn %{path: path, label: label, max_chars: max_chars} ->
+      excerpt = read_excerpt(Path.join(workspace, path), max_chars)
+      "\n\n    ## #{label} (`#{path}`)\n    #{excerpt}"
+    end)
+  end
+
   defp normalize_title(t), do: t |> to_string() |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, " ") |> String.trim()
   defp normalize_path(p), do: p |> to_string() |> String.trim() |> String.trim_leading("./")
   defp sanitize_filename(name), do: name |> to_string() |> String.replace(~r/[^a-zA-Z0-9._-]+/, "_")
@@ -1037,6 +1103,12 @@ defmodule CrescendoMaster.ReportCardRunner do
 
   defp safe_record_spend(pool_id, micro) do
     QuotaProbe.record_spend(pool_id, micro)
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp safe_record_rate_limit(pool_id) do
+    QuotaProbe.record_rate_limit(pool_id)
   catch
     :exit, _ -> :ok
   end

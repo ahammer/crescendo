@@ -100,20 +100,56 @@ defmodule CrescendoCore.Runtime.ProvidersTest do
     assert Jason.decode!(Enum.at(argv, settings_idx + 1)) == settings
   end
 
-  test "Claude streams assistant blocks, cost, and rate-limit detection", %{tmp: tmp} do
+  test "Claude streams assistant blocks, cost, permission modes, and rate-limit detection", %{tmp: tmp} do
+    args_file = Path.join(tmp, "claude_args.txt")
+
     fake_claude =
       write_fake_cli(tmp, "fake-claude", """
-      echo '{"type":"system","session_id":"cl-99","model":"claude-sonnet-5-5"}'
+      printf '%s\\n' "$@" > "#{args_file}"
+      echo '{"type":"system","session_id":"cl-99","model":"claude-opus-5-6"}'
       echo '{"type":"assistant","session_id":"cl-99","message":{"content":[{"type":"text","text":"{\\"verdict\\":\\"approve\\"}"}]}}'
-      echo '{"type":"result","session_id":"cl-99","is_error":false,"total_cost_usd":0.042,"usage":{"input_tokens":200,"output_tokens":50}}'
+      echo '{"type":"result","session_id":"cl-99","is_error":false,"total_cost_usd":0.042,"usage":{"input_tokens":200,"output_tokens":50,"output_tokens_details":{"thinking_tokens":12}}}'
       """)
 
-    assert {:ok, session} = Claude.start_session(tmp, command: fake_claude, model: "sonnet", mode: :read_only)
+    assert {:ok, models} = Claude.list_models()
+    assert Enum.any?(models, &(&1.slug == "claude-opus-5-6" and &1.pool_id == "claude" and &1.family == :claude))
+
+    assert {:ok, session} = Claude.start_session(tmp, command: fake_claude, model: "claude-opus-5-6", effort: "high", mode: :read_only)
     assert {:ok, result, updated} = Claude.run_turn(session, "review PR")
     assert result.status == :ok
+    assert result.observed_model == "claude-opus-5-6"
     assert result.structured_output == %{"verdict" => "approve"}
     assert result.cost_usd_micro == 42_000
+    assert result.usage.thinking_tokens == 12
     assert updated.session_id == "cl-99"
+
+    read_only_argv = args_file |> File.read!() |> String.split("\n", trim: true)
+    assert "--permission-mode" in read_only_argv
+    assert "plan" in read_only_argv
+    refute "--dangerously-skip-permissions" in read_only_argv
+    assert "--model" in read_only_argv
+    assert "claude-opus-5-6" in read_only_argv
+    assert "--effort" in read_only_argv
+    assert "high" in read_only_argv
+
+    assert {:ok, auto_session} =
+             Claude.start_session(tmp, command: fake_claude, model: "claude-opus-5-6", effort: "xhigh", mode: :auto)
+
+    assert {:ok, _auto_result, _} = Claude.run_turn(auto_session, "implement feature")
+    auto_argv = args_file |> File.read!() |> String.split("\n", trim: true)
+    assert "--dangerously-skip-permissions" in auto_argv
+    refute "--permission-mode" in auto_argv
+
+    fake_auth_fail =
+      write_fake_cli(tmp, "fake-claude-auth-fail", """
+      echo '{"type":"system","session_id":"cl-auth","model":"claude-opus-5-6"}'
+      echo '{"type":"result","session_id":"cl-auth","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+      exit 1
+      """)
+
+    assert {:ok, auth_session} = Claude.start_session(tmp, command: fake_auth_fail, model: "claude-opus-5-6")
+    assert {:ok, auth_result, _} = Claude.run_turn(auth_session, "test")
+    assert auth_result.status == :rate_limited
   end
 
   test "Codex executes json turns and probes quota", %{tmp: tmp} do

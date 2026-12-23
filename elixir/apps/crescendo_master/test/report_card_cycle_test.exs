@@ -93,6 +93,86 @@ defmodule CrescendoMaster.ReportCardCycleTest do
     assert skip_reasons["Overlapping startup tweak"] == "overlapping_touched_paths"
   end
 
+  test "report card supports showcase_games category, project focus, and custom context_docs", %{tmp: tmp} do
+    File.mkdir_p!(Path.join(tmp, "docs/games"))
+    File.write!(Path.join(tmp, "docs/games/README.md"), "# Showcase Games\nCastle Attack and Dig\n")
+
+    {:ok, project} =
+      Board.upsert_project(%{
+        id: "metalrain-focus",
+        name: "MetalRain Focus",
+        repo_slug: "ahammer/metalrain",
+        default_branch: "main",
+        config_json: %{
+          "delivery_mode" => "github_pr",
+          "report_card" => %{
+            "enabled" => true,
+            "batch_size" => 8,
+            "max_per_category" => 3,
+            "category_caps" => %{"showcase_games" => 2, "correctness_tests" => 1},
+            "focus" => "Release Sandbox with approachability and bar-raise showcase games.",
+            "context_docs" => [
+              %{"label" => "Showcase Guide", "path" => "docs/games/README.md", "max_chars" => 1000}
+            ],
+            "probes" => [%{"name" => "docs_check", "command" => "echo ok"}]
+          }
+        }
+      })
+
+    parent = self()
+
+    probe_runner = fn _p, _ws, ev_dir, _env ->
+      %{"status" => "passed", "exit_code" => 0, "duration_ms" => 5, "summary" => "ok", "log_path" => Path.join(ev_dir, "p.log")}
+    end
+
+    agent_runner = fn _proj, _ws, prompt, _sr ->
+      send(parent, {:captured_prompt, prompt})
+
+      {:ok,
+       %{
+         "summary" => "Focused showcase + approachability batch",
+         "ratings" => [%{"area" => "showcase.games", "status" => "yellow", "observed" => "ok", "gap" => "opening"}],
+         "report_card_markdown" => "# Focused RC\n",
+         "proposals" => [
+           %{
+             "title" => "Improve Castle Attack opening shot readability",
+             "category" => "showcase_games",
+             "touched_paths" => ["content/games/castle-attack/keep-sight.mrgraph"],
+             "description" => "Raise Castle Attack opening clarity",
+             "acceptance_criteria" => "Opening action is unmistakable",
+             "complexity" => "standard",
+             "risk" => "low",
+             "platform" => "linux",
+             "required_capabilities" => [],
+             "composite_score" => 4.9,
+             "rationale" => "Bar-raise showcase opening"
+           }
+         ]
+       }}
+    end
+
+    publisher = fn _p, _c, _ws, _sha, _md, _cfg -> {:ok, "cafebabe"} end
+
+    assert {:ok, res} =
+             ReportCardRunner.run_cycle_report_card(project,
+               state_root: tmp,
+               workspace: tmp,
+               open_prs: [],
+               probe_runner: probe_runner,
+               agent_runner: agent_runner,
+               publisher: publisher
+             )
+
+    assert_received {:captured_prompt, prompt}
+    assert String.contains?(prompt, "Release Sandbox with approachability and bar-raise showcase games.")
+    assert String.contains?(prompt, "## Showcase Guide (`docs/games/README.md`)")
+    assert String.contains?(prompt, "Castle Attack and Dig")
+    assert String.contains?(prompt, "IMPACT & ANTI-BUSYWORK BAR")
+    assert String.contains?(prompt, "`correctness_tests` <= 1")
+    assert [created] = res.created
+    assert created.category == "showcase_games"
+  end
+
   test "full cycle lifecycle: draining -> report_card -> executing -> 4h timeout closes PRs -> next report card enforces cooldown",
        %{tmp: tmp, project: project} do
     # 1. Pre-cycle legacy item drains first before Cycle 1 starts

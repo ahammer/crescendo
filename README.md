@@ -13,8 +13,7 @@ Crescendo v2 is a multi-provider, cross-platform distributed coding-agent coordi
   - GitHub is used strictly for Git transport and Pull Request diff review/merging — zero GitHub Issues/Labels or external issue trackers.
   - Control everything from chat via `crescendo mcp` on Linux or mTLS-proxied `crescendo-worker mcp` on macOS and Windows.
 - **Multi-Provider Economics**:
-  - **AGY (`$200`)** is the primary workhorse: `agy:gemini` (`gemini-4-hydrogen/carbon/neon`) handles delivery, triage, helpers, research, and scorecarding, spilling over to `agy:3p` (`claude-sonnet/opus-5-5`) when `agy:gemini` dips.
-  - **Claude (`$20`) & Codex (`$20`)** are strictly reserved for **cross-provider PR reviews** (distinct model family from author, tiered single vs. dual review), **selective 3-model Council** votes, and **stuck-retry escalations** (`attempt >= 2`).
+  - **Claude (`claude-opus-5-6` / `claude-sonnet-5-5`)**, **Codex (`gpt-6.3-astra`)**, and **AGY (`agy:gemini` Orchestrator Neon + Helium)** share weighted 3-way primary delivery, Report Cards, cross-provider PR reviews, 3-model Council votes, and stuck-retry escalations (`attempt >= 2`), spilling over to `agy:3p` (`claude-sonnet/opus-5-5`) when primary pools dip.
 - **Home LAN mTLS & Best-Effort 3-OS Verification**:
   - Self-signed Cluster CA (`crescendo cluster ca init` / `cert master` / `bundle <node_id>`) cryptographically binds each worker's `node_id` to its client certificate `CN`.
   - Best-effort parallel Linux/macOS/Windows PR verification runs on whichever OS nodes are currently online (never blocking merges when a Mac or Windows box is sleeping).

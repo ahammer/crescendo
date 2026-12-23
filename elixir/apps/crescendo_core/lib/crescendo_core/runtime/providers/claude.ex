@@ -1,7 +1,7 @@
 defmodule CrescendoCore.Runtime.Providers.Claude do
   @moduledoc """
-  Claude Code (`claude`) CLI provider — reserved $20 secondary provider for
-  cross-provider PR reviews, selective 3-model Council opinions, and stuck-retry escalations.
+  Claude Code (`claude`) CLI provider — primary multi-role provider (delivery, Report Cards,
+  cross-provider PR reviews, 3-model Council, and escalations) powered by `claude-opus-5-6`.
   """
 
   @behaviour CrescendoCore.Runtime.Provider
@@ -10,7 +10,7 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
   alias CrescendoCore.Runtime.{Event, ProcessControl}
 
   @default_command "claude"
-  @default_timeout_ms 900_000
+  @default_timeout_ms 1_800_000
 
   @impl true
   def id, do: :claude
@@ -28,10 +28,10 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
           provider: :claude,
           command: exe,
           workspace: Path.expand(workspace),
-          model: Keyword.get(opts, :model, "sonnet"),
+          model: Keyword.get(opts, :model, "claude-opus-5-6"),
           effort: Keyword.get(opts, :effort),
           mode: Keyword.get(opts, :mode, :auto),
-          session_id: Keyword.get(opts, :session_id),
+          session_id: Keyword.get(opts, :session_id) || Keyword.get(opts, :conversation_id),
           mcp_config: Keyword.get(opts, :mcp_config),
           env: Keyword.get(opts, :env, %{}),
           active_port: nil
@@ -94,10 +94,11 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
   def list_models(_opts \\ []) do
     {:ok,
      [
-       %{slug: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", provider: :claude, pool_id: "claude", family: :claude},
+       %{slug: "claude-opus-5-6", display_name: "Claude Opus 5.6", provider: :claude, pool_id: "claude", family: :claude},
        %{slug: "claude-opus-5-5", display_name: "Claude Opus 5.5", provider: :claude, pool_id: "claude", family: :claude},
-       %{slug: "sonnet", display_name: "Claude Sonnet (Latest)", provider: :claude, pool_id: "claude", family: :claude},
-       %{slug: "opus", display_name: "Claude Opus (Latest)", provider: :claude, pool_id: "claude", family: :claude}
+       %{slug: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", provider: :claude, pool_id: "claude", family: :claude},
+       %{slug: "opus", display_name: "Claude Opus (Latest)", provider: :claude, pool_id: "claude", family: :claude},
+       %{slug: "sonnet", display_name: "Claude Sonnet (Latest)", provider: :claude, pool_id: "claude", family: :claude}
      ]}
   end
 
@@ -117,10 +118,10 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
     mode = Keyword.get(opts, :mode, session.mode)
     json_schema = Keyword.get(opts, :json_schema)
 
-    ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
+    ["-p", "--output-format", "stream-json", "--verbose"]
+    |> maybe_permission_mode(mode)
     |> maybe_flag("--model", model)
     |> maybe_flag("--effort", effort)
-    |> maybe_permission_mode(mode)
     |> maybe_flag("--resume", session.session_id)
     |> maybe_flag("--json-schema", encode_schema(json_schema))
     |> maybe_mcp(session.mcp_config)
@@ -131,9 +132,9 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
   defp maybe_flag(args, _flag, ""), do: args
   defp maybe_flag(args, flag, val), do: args ++ [flag, to_string(val)]
 
-  defp maybe_permission_mode(args, :read_only), do: args ++ ["--permission-mode", "plan"]
-  defp maybe_permission_mode(args, :plan), do: args ++ ["--permission-mode", "plan"]
-  defp maybe_permission_mode(args, _), do: args
+  defp maybe_permission_mode(args, m) when m in [:read_only, :plan], do: args ++ ["--permission-mode", "plan"]
+  defp maybe_permission_mode(args, :accept_edits), do: args ++ ["--permission-mode", "acceptEdits"]
+  defp maybe_permission_mode(args, _), do: args ++ ["--dangerously-skip-permissions"]
 
   defp maybe_mcp(args, nil), do: args
   defp maybe_mcp(args, path), do: args ++ ["--strict-mcp-config", "--mcp-config", path]
@@ -261,7 +262,15 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
     input = u["input_tokens"] || 0
     output = u["output_tokens"] || 0
     cache = u["cache_read_input_tokens"] || 0
-    %{input_tokens: input, output_tokens: output, thinking_tokens: 0, cache_read_tokens: cache, total_tokens: input + output}
+    thinking = get_in(u, ["output_tokens_details", "thinking_tokens"]) || 0
+
+    %{
+      input_tokens: input,
+      output_tokens: output,
+      thinking_tokens: thinking,
+      cache_read_tokens: cache,
+      total_tokens: input + output
+    }
   end
 
   defp parse_claude_usage(_, fallback), do: fallback
@@ -300,13 +309,18 @@ defmodule CrescendoCore.Runtime.Providers.Claude do
   defp rate_limit_error?(reason) do
     down = String.downcase(reason)
 
-    String.contains?(down, "rate limit") or String.contains?(down, "quota") or String.contains?(down, "429") or
+    String.contains?(down, "rate limit") or String.contains?(down, "usage limit") or
+      String.contains?(down, "hit your limit") or String.contains?(down, "limit reached") or
+      String.contains?(down, "quota") or String.contains?(down, "429") or
       String.contains?(down, "overloaded")
   end
 
   defp auth_error?(reason) do
     down = String.downcase(reason)
-    String.contains?(down, "failed to authenticate") or String.contains?(down, "oauth") or String.contains?(down, "authentication_failed")
+
+    String.contains?(down, "failed to authenticate") or String.contains?(down, "oauth") or
+      String.contains?(down, "authentication_failed") or String.contains?(down, "not logged in") or
+      String.contains?(down, "/login") or String.contains?(down, "invalid api key")
   end
 
   defp emit(on_event, kind, payload) do

@@ -3,7 +3,7 @@ defmodule CrescendoMaster.Routing.PolicyState do
   Atomic operator-owned policy files persisted under `state_root`:
   - `intelligence-policy.json`: global `gain` (`0.0..2.0`) and revision.
   - `frontier-mode.json`: unified provider-agnostic Frontier/Boost permission for work execution
-    gating `tier_3` models (Gemini 4 Neon XHigh, Claude Opus 5.5 High, GPT-6 Astra) and Tier-2 floors.
+    gating `tier_3` models (Gemini Orchestrator Neon XHigh, Claude Opus 5.6 XHigh, GPT-6.3 Astra XHigh) and Tier-2 floors.
     Disabled by default for work execution (Report Card cycles and code reviews keep Frontier enabled independently).
   """
 

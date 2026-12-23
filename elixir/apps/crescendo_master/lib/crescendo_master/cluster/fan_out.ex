@@ -30,20 +30,25 @@ defmodule CrescendoMaster.Cluster.FanOut do
   - `:lease_manager` — `LeaseManager` server
   - `:persist` — record results to SQLite (default `true`)
   - `:timeout_ms` — per-platform verification timeout (default `300_000`)
+  - `:slot_wait_ms` — max wait when a matching node is online but busy (default `120_000`)
+  - `:slot_poll_ms` — poll interval while waiting for a busy online node (default `2_000`)
   """
   @spec run_matrix(WorkItem.t(), String.t(), [target()], keyword()) :: {:ok, map()}
   def run_matrix(%WorkItem{} = item, pr_head_sha, targets, opts \\ []) when is_binary(pr_head_sha) and is_list(targets) do
     registry = Keyword.get(opts, :registry, NodeRegistry)
     lease_mgr = Keyword.get(opts, :lease_manager, LeaseManager)
     timeout_ms = Keyword.get(opts, :timeout_ms, 300_000)
-    nodes = NodeRegistry.list_nodes(registry)
+    slot_wait_ms = Keyword.get(opts, :slot_wait_ms, 120_000)
+    slot_poll_ms = Keyword.get(opts, :slot_poll_ms, 2_000)
 
     results =
       targets
       |> Task.async_stream(
-        fn target -> run_platform_target(item, pr_head_sha, target, nodes, lease_mgr, timeout_ms) end,
+        fn target ->
+          run_platform_target(item, pr_head_sha, target, registry, lease_mgr, timeout_ms, slot_wait_ms, slot_poll_ms)
+        end,
         max_concurrency: max(length(targets), 1),
-        timeout: timeout_ms + 15_000,
+        timeout: timeout_ms + slot_wait_ms + 15_000,
         on_timeout: :kill_task
       )
       |> Enum.zip(targets)
@@ -119,7 +124,7 @@ defmodule CrescendoMaster.Cluster.FanOut do
     |> String.trim()
   end
 
-  defp run_platform_target(item, pr_head_sha, target, nodes, lease_mgr, default_timeout) do
+  defp run_platform_target(item, pr_head_sha, target, registry, lease_mgr, default_timeout, slot_wait_ms, slot_poll_ms) do
     platform = to_string(field(target, :platform, "linux"))
     cmd = to_string(field(target, :command, "true"))
     display_cmd = to_string(field(target, :display_command, cmd))
@@ -127,8 +132,8 @@ defmodule CrescendoMaster.Cluster.FanOut do
     requires = List.wrap(field(target, :requires, []))
     timeout_ms = field(target, :timeout_ms, default_timeout)
 
-    case Scheduler.select_from_nodes(nodes, platform: platform, capabilities: requires) do
-      {:wait, reason} ->
+    case acquire_platform_node(registry, platform, requires, slot_wait_ms, slot_poll_ms) do
+      {:skip, reason} ->
         %{
           platform: platform,
           node_id: nil,
@@ -141,6 +146,46 @@ defmodule CrescendoMaster.Cluster.FanOut do
       {:ok, node} ->
         dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, target_env, node, lease_mgr, timeout_ms)
     end
+  end
+
+  defp acquire_platform_node(registry, platform, requires, slot_wait_ms, slot_poll_ms) do
+    deadline = System.monotonic_time(:millisecond) + max(slot_wait_ms, 0)
+    do_acquire_platform_node(registry, platform, requires, deadline, max(slot_poll_ms, 10), slot_wait_ms, false)
+  end
+
+  defp do_acquire_platform_node(registry, platform, requires, deadline, slot_poll_ms, slot_wait_ms, waited?) do
+    nodes = NodeRegistry.list_nodes(registry)
+
+    case Scheduler.select_from_nodes(nodes, platform: platform, capabilities: requires) do
+      {:ok, node} ->
+        {:ok, node}
+
+      {:wait, reason} ->
+        if online_matching_node?(nodes, platform, requires) and System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(slot_poll_ms)
+          do_acquire_platform_node(registry, platform, requires, deadline, slot_poll_ms, slot_wait_ms, true)
+        else
+          summary =
+            if waited?,
+              do: "online #{platform} node(s) remained busy after #{slot_wait_ms}ms: #{reason}",
+              else: reason
+
+          {:skip, summary}
+        end
+    end
+  end
+
+  defp online_matching_node?(nodes, platform, requires) do
+    req_down = Enum.map(requires, &String.downcase(to_string(&1)))
+
+    Enum.any?(nodes, fn node ->
+      node.status == :online and
+        Map.get(node, :disk_pressure, :ok) != :hard and
+        (platform == "any" or String.downcase(to_string(node.os)) == String.downcase(platform)) and
+        Enum.all?(req_down, fn cap ->
+          Enum.any?(node.capabilities || [], &(String.downcase(to_string(&1)) == cap))
+        end)
+    end)
   end
 
   defp dispatch_platform_target(item, pr_head_sha, platform, cmd, display_cmd, target_env, node, lease_mgr, timeout_ms) do

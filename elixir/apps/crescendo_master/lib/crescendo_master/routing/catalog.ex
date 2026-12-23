@@ -1,16 +1,18 @@
 defmodule CrescendoMaster.Routing.Catalog do
   @moduledoc """
-  Canonical capability tiers (`tier_0`..`tier_3`) and strict 4-pool role boundaries:
+  Canonical capability tiers (`tier_0`..`tier_3`) and 4-pool role boundaries:
 
+  - `claude` (Claude Code CLI primary): weighted Frontier & delivery pool (`claude-opus-5-6`
+    medium/high/xhigh on tiers 1-3, `claude-sonnet-5-5` low on tier 0), Report Cards, reviews,
+    council, escalation.
   - `codex` ($100 Pro Lite): primary weighted Frontier & delivery pool (`gpt-6.3-astra` medium/high/xhigh),
     Report Cards, reviews, council, escalation.
   - `agy:gemini` ($200 primary): routine delivery & fast triage (`gemini-helium-medium`),
     standard-to-Frontier Orchestrator (`gemini-pro-orchestrator-neon` pairing `gemini-4-neon-xhigh`
     coordinator with tier-scaled `gemini-helium-{medium,high,xhigh}` worker), cross-family reviews,
     helpers, research fallback, matrix verify, council.
-  - `agy:3p` ($200 AGY Claude bucket): implementation spillover, reviews, council, escalation.
-  - `claude` ($20 direct): STRICTLY RESERVED for reviews, council, and stuck-retry escalations —
-    never burned on routine delivery or delivery spillover.
+  - `agy:3p` ($200 AGY Claude bucket): implementation spillover (`claude-sonnet/opus-5-5`),
+    reviews, council, escalation.
   """
 
   @type tier :: 0 | 1 | 2 | 3
@@ -54,7 +56,20 @@ defmodule CrescendoMaster.Routing.Catalog do
         :escalation
       ]),
     "agy:3p" => MapSet.new([:delivery_spillover, :reviewer, :council_panelist, :escalation]),
-    "claude" => MapSet.new([:reviewer, :council_panelist, :escalation]),
+    "claude" =>
+      MapSet.new([
+        :delivery,
+        :delivery_spillover,
+        :triage,
+        :helper,
+        :research,
+        :scorecard,
+        :matrix_verify,
+        :council_panelist,
+        :council_chair,
+        :reviewer,
+        :escalation
+      ]),
     "codex" =>
       MapSet.new([
         :delivery,
@@ -88,7 +103,7 @@ defmodule CrescendoMaster.Routing.Catalog do
         settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-medium"}}
       },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-sonnet-5-5-medium", effort: "medium", family: :claude},
-      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-sonnet-5-5", effort: "medium", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-6", effort: "medium", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "medium", family: :openai}
     },
     2 => %{
@@ -101,7 +116,7 @@ defmodule CrescendoMaster.Routing.Catalog do
         settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-high"}}
       },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-medium", effort: "medium", family: :claude},
-      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "medium", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-6", effort: "high", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "high", family: :openai}
     },
     3 => %{
@@ -114,12 +129,12 @@ defmodule CrescendoMaster.Routing.Catalog do
         settings_json: %{"orchestrator" => %{"planner" => @orchestrator_planner, "executor" => "gemini-helium-xhigh"}}
       },
       "agy:3p" => %{provider: :agy, pool_id: "agy:3p", model: "claude-opus-5-5-high", effort: "high", family: :claude},
-      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-5", effort: "high", family: :claude},
+      "claude" => %{provider: :claude, pool_id: "claude", model: "claude-opus-5-6", effort: "xhigh", family: :claude},
       "codex" => %{provider: :codex, pool_id: "codex", model: "gpt-6.3-astra", effort: "xhigh", family: :openai}
     }
   }
 
-  @doc "Returns true iff `pool_id` is authorized to execute `role` (enforces $20 plan protection)."
+  @doc "Returns true iff `pool_id` is authorized to execute `role`."
   @spec role_allowed?(String.t(), role()) :: boolean()
   def role_allowed?(pool_id, role) when is_binary(pool_id) and is_atom(role) do
     case Map.fetch(@pool_allowed_roles, pool_id) do
@@ -137,23 +152,23 @@ defmodule CrescendoMaster.Routing.Catalog do
     end
   end
 
-  @doc "Default ordered pool list for a given role (weighted toward Codex gpt-6.3-astra for Frontier & shared delivery)."
+  @doc "Default ordered pool list for a given role across primary pools (`claude`, `codex`, `agy:gemini`) and `agy:3p` spillover."
   @spec pools_for_role(role()) :: [String.t()]
-  def pools_for_role(:delivery), do: ["codex", "agy:gemini", "agy:3p"]
-  def pools_for_role(:triage), do: ["agy:gemini", "codex", "agy:3p"]
-  def pools_for_role(:helper), do: ["agy:gemini", "codex"]
-  def pools_for_role(:research), do: ["codex", "agy:gemini", "agy:3p"]
-  def pools_for_role(:scorecard), do: ["codex", "agy:gemini", "agy:3p"]
-  def pools_for_role(:matrix_verify), do: ["agy:gemini", "codex"]
-  def pools_for_role(:council_chair), do: ["codex", "agy:gemini"]
-  def pools_for_role(:reviewer), do: ["codex", "agy:3p", "claude", "agy:gemini"]
-  def pools_for_role(:escalation), do: ["codex", "agy:3p", "claude", "agy:gemini"]
-  def pools_for_role(:council_panelist), do: ["codex", "agy:gemini", "claude", "agy:3p"]
+  def pools_for_role(:delivery), do: ["claude", "codex", "agy:gemini", "agy:3p"]
+  def pools_for_role(:triage), do: ["agy:gemini", "codex", "claude", "agy:3p"]
+  def pools_for_role(:helper), do: ["agy:gemini", "codex", "claude"]
+  def pools_for_role(:research), do: ["claude", "codex", "agy:gemini", "agy:3p"]
+  def pools_for_role(:scorecard), do: ["claude", "codex", "agy:gemini", "agy:3p"]
+  def pools_for_role(:matrix_verify), do: ["agy:gemini", "codex", "claude"]
+  def pools_for_role(:council_chair), do: ["claude", "codex", "agy:gemini"]
+  def pools_for_role(:reviewer), do: ["claude", "codex", "agy:3p", "agy:gemini"]
+  def pools_for_role(:escalation), do: ["claude", "codex", "agy:3p", "agy:gemini"]
+  def pools_for_role(:council_panelist), do: ["claude", "codex", "agy:gemini", "agy:3p"]
   def pools_for_role(_), do: ["agy:gemini"]
 
-  @doc "Default traffic weights across primary healthy `:delivery` pools."
+  @doc "Default 3-way traffic weights across primary healthy `:delivery` pools."
   @spec delivery_weights() :: %{String.t() => pos_integer()}
-  def delivery_weights, do: %{"codex" => 65, "agy:gemini" => 35}
+  def delivery_weights, do: %{"claude" => 34, "codex" => 33, "agy:gemini" => 33}
 
   @doc "Infers the model family (`:gemini`, `:claude`, `:openai`) from a model slug or provider."
   @spec family_of(String.t() | nil, atom() | String.t() | nil) :: atom()

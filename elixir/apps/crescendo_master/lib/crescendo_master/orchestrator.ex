@@ -6,8 +6,8 @@ defmodule CrescendoMaster.Orchestrator do
   1. **Auto-Triage & Selective 3-Model Council**: Untriaged items (`complexity == nil`)
      run `Triage.triage_item/2` (fast AGY Hydrogen -> selective 3-model Council on complex/high-risk/ambiguous).
   2. **Delivery Dispatch**: `Governor` weighted project slot + `Cluster.Scheduler` target OS node +
-     `Routing.Resolver` (`agy:gemini` primary, `agy:3p` spillover, `$20` plan protection,
-     cross-provider escalation on retry >= 2). Streams events to per-run JSONL transcripts.
+     `Routing.Resolver` (`claude` + `codex` + `agy:gemini` 3-way weighted primary delivery,
+     `agy:3p` spillover, cross-provider escalation on retry >= 2). Streams events to per-run JSONL transcripts.
   3. **Auto-Verification & Tiered Cross-Provider Review**: Items in `"verifying"` run best-effort
      3-OS `Cluster.FanOut` + real distinct-family `Reviewer.review/5` on the real diff ->
      `ReviewPolicy.evaluate_merge_gate/4` -> merge or route back with blocking findings.
@@ -196,8 +196,8 @@ defmodule CrescendoMaster.Orchestrator do
     |> maybe_advance_report_card_cycle(project)
     |> maybe_autopilot_project(project)
     |> maybe_triage_project(project)
-    |> maybe_dispatch_project(project)
     |> maybe_verify_project(project)
+    |> maybe_dispatch_project(project)
   end
 
   defp maybe_advance_report_card_cycle(%{auto_autopilot: false} = state, _project), do: state
@@ -350,15 +350,49 @@ defmodule CrescendoMaster.Orchestrator do
       |> Enum.reject(&MapSet.member?(state.triaging_keys, &1.key))
 
     Governor.report_demand(project.id, length(dispatchable), state.governor)
+    delivery_cap = effective_delivery_cap(state, project)
 
     Enum.reduce(dispatchable, state, fn item, acc ->
-      # Wait for triage to finish if auto_triage is enabled and item has no complexity yet
-      if acc.auto_triage and is_nil(item.complexity) do
-        acc
-      else
-        maybe_dispatch_item(acc, project, item)
+      active_for_project = count_project_leases(acc.active_leases, project.id)
+
+      cond do
+        acc.auto_triage and is_nil(item.complexity) ->
+          acc
+
+        active_for_project >= delivery_cap ->
+          acc
+
+        true ->
+          maybe_dispatch_item(acc, project, item)
       end
     end)
+  end
+
+  defp effective_delivery_cap(state, project) do
+    online_slots =
+      try do
+        state.registry
+        |> CrescendoMaster.Cluster.NodeRegistry.list_nodes()
+        |> Enum.filter(&(&1.status == :online))
+        |> Enum.map(& &1.slots)
+        |> Enum.sum()
+        |> max(1)
+      catch
+        :exit, _ -> 1
+      end
+
+    base_cap = min(project.cap || online_slots, online_slots)
+    verifying_pending? = Board.list_work_items(project_id: project.id, state: "verifying", limit: 1) != []
+
+    if verifying_pending? and base_cap > 1 do
+      base_cap - 1
+    else
+      base_cap
+    end
+  end
+
+  defp count_project_leases(active_leases, project_id) do
+    Enum.count(active_leases, fn {_lid, meta} -> meta.project_id == project_id end)
   end
 
   defp maybe_verify_project(%{auto_verify: false} = state, _project), do: state
@@ -426,6 +460,8 @@ defmodule CrescendoMaster.Orchestrator do
       prev_family = if item.author_family, do: String.to_existing_atom(item.author_family)
       profile = %{"complexity" => item.complexity || "standard", "risk" => item.risk || "normal"}
 
+      required_locks = required_locks_for(item)
+
       with {:ok, route} <-
              Resolver.resolve(profile, :delivery, {project.id, item.key},
                gain: gain,
@@ -439,7 +475,7 @@ defmodule CrescendoMaster.Orchestrator do
                project.id,
                item.key,
                :delivery,
-               [platform: item.platform, capabilities: item.required_capabilities, provider: route.provider],
+               [platform: item.platform, capabilities: item.required_capabilities, provider: route.provider, locks: required_locks],
                state.governor
              ),
            run_uid = "run_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
@@ -460,7 +496,8 @@ defmodule CrescendoMaster.Orchestrator do
              }),
            slot = allocate_slot(state.active_leases, get_in(item.metadata || %{}, ["slot"])),
            task = build_delivery_task(project, item, route, slot, run),
-           {:ok, lease_id} <- LeaseManager.dispatch(node.node_id, task, self(), server: state.lease_manager) do
+           {:ok, lease_id} <-
+             LeaseManager.dispatch(node.node_id, task, self(), server: state.lease_manager, locks: required_locks) do
         {:ok, _} =
           Board.update_work_item(item, %{
             state: "in_progress",
@@ -873,6 +910,10 @@ defmodule CrescendoMaster.Orchestrator do
 
         {:ok, rec}
 
+      {:error, {:review_failed, _provider, :rate_limited, _err} = reason} ->
+        safe_record_rate_limit(quota_probe, route.pool_id)
+        {:error, reason}
+
       {:error, reason} ->
         {:error, reason}
     end
@@ -1120,9 +1161,35 @@ defmodule CrescendoMaster.Orchestrator do
       "effort" => route.effort,
       "settings_json" => Map.get(route, :settings_json),
       "mode" => "auto",
+      "timeout_ms" => delivery_timeout_ms(project, item),
       "prompt" => prompt
     }
   end
+
+  @doc "Derives hardware resource locks (such as `[\"gpu\"]`) required by a work item."
+  @spec required_locks_for(WorkItem.t()) :: [String.t()]
+  def required_locks_for(%WorkItem{required_capabilities: caps}) do
+    down = caps |> List.wrap() |> Enum.map(&String.downcase(to_string(&1)))
+    if Enum.any?(down, &(&1 in ["gpu", "vulkan"])), do: ["gpu"], else: []
+  end
+
+  @doc "Computes the delivery worker turn timeout in milliseconds, scaling up for complex/GPU/perf work."
+  @spec delivery_timeout_ms(map(), WorkItem.t()) :: pos_integer()
+  def delivery_timeout_ms(project, %WorkItem{} = item) do
+    delivery_cfg = get_in(project.config_json || %{}, ["delivery"]) || %{}
+    base_ms = parse_timeout_ms(delivery_cfg["timeout_ms"], 1_800_000)
+    complex_ms = parse_timeout_ms(delivery_cfg["complex_timeout_ms"], 3_600_000)
+
+    heavy? =
+      item.complexity in ["complex", "exceptional"] or
+        required_locks_for(item) != [] or
+        item.category in ["performance_budgets", "rendering_simulation"]
+
+    if heavy?, do: max(complex_ms, base_ms), else: base_ms
+  end
+
+  defp parse_timeout_ms(v, _default) when is_integer(v) and v >= 60_000, do: v
+  defp parse_timeout_ms(_, default), do: default
 
   defp reconcile_orphaned_in_progress do
     Board.list_work_items(state: "in_progress", limit: 100)

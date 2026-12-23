@@ -5,54 +5,67 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
   alias CrescendoMaster.Routing.{Catalog, PolicyState, Resolver}
   alias CrescendoMaster.Schema.{Project, Review, VerificationMatrix, VerificationResult, WorkItem}
 
-  test "Resolver protects $20 Claude plan, enables $100 Codex gpt-6.3-astra delivery, and weights delivery toward Codex" do
-    refute Catalog.role_allowed?("claude", :delivery)
-    refute Catalog.role_allowed?("claude", :delivery_spillover)
+  test "Resolver enables Claude Opus 5.6 primary pool alongside Codex and AGY Gemini with 3-way weighted delivery" do
+    assert Catalog.role_allowed?("claude", :delivery)
+    assert Catalog.role_allowed?("claude", :delivery_spillover)
+    assert Catalog.role_allowed?("claude", :research)
     assert Catalog.role_allowed?("codex", :delivery)
     assert Catalog.role_allowed?("codex", :delivery_spillover)
     assert Catalog.role_allowed?("agy:3p", :delivery_spillover)
 
-    # Frontier research (Report Card) weights to Codex gpt-6.3-astra xhigh when healthy
+    # Frontier research (Report Card) routes to Claude Opus 5.6 xhigh when healthy, falling back to Codex
     assert {:ok, rc_route} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "normal"}, :research, {"metalrain", :report_card},
                frontier_enabled: true
              )
 
-    assert rc_route.pool_id == "codex"
-    assert rc_route.model == "gpt-6.3-astra"
+    assert rc_route.pool_id == "claude"
+    assert rc_route.model == "claude-opus-5-6"
     assert rc_route.effort == "xhigh"
 
-    # Weighted delivery splits deterministically ~65/35 toward Codex (gpt-6.3-astra) vs AGY Gemini
+    assert {:ok, rc_fallback} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "normal"}, :research, {"metalrain", :report_card},
+               frontier_enabled: true,
+               pool_states: %{"claude" => :paused, "codex" => :ok, "agy:gemini" => :ok}
+             )
+
+    assert rc_fallback.pool_id == "codex"
+    assert rc_fallback.model == "gpt-6.3-astra"
+    assert rc_fallback.effort == "xhigh"
+
+    # Weighted delivery splits deterministically 3-way across Claude (Opus 5.6), Codex (Astra 6.3), and AGY Gemini
     picks =
-      for i <- 1..100 do
+      for i <- 1..150 do
         {:ok, r} = Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-#{i}", frontier_enabled: false)
         {r.pool_id, r.model}
       end
 
+    claude_count = Enum.count(picks, fn {p, m} -> p == "claude" and m == "claude-opus-5-6" end)
     codex_count = Enum.count(picks, fn {p, m} -> p == "codex" and m == "gpt-6.3-astra" end)
     gemini_count = Enum.count(picks, fn {p, m} -> p == "agy:gemini" and m == "gemini-pro-orchestrator-neon" end)
-    assert codex_count + gemini_count == 100
-    assert codex_count > gemini_count
-    assert gemini_count > 15
+    assert claude_count + codex_count + gemini_count == 150
+    assert claude_count > 25
+    assert codex_count > 25
+    assert gemini_count > 25
 
-    # When both primary delivery pools hit soft_limit, delivery spills to agy:3p — NEVER $20 claude
+    # When all three primary delivery pools hit soft_limit, delivery spills to agy:3p
     assert {:ok, spilled} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
-               pool_states: %{"codex" => :soft_limit, "agy:gemini" => :soft_limit, "agy:3p" => :ok, "claude" => :ok}
+               pool_states: %{"claude" => :soft_limit, "codex" => :soft_limit, "agy:gemini" => :soft_limit, "agy:3p" => :ok}
              )
 
     assert spilled.pool_id == "agy:3p"
     assert spilled.spillover_reason != nil
 
-    # When codex and both AGY pools are paused, delivery waits rather than spending $20 claude
+    # When all four pools are paused, delivery waits cleanly
     assert {:wait, _} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-1",
-               pool_states: %{"codex" => :paused, "agy:gemini" => :paused, "agy:3p" => :paused, "claude" => :ok}
+               pool_states: %{"claude" => :paused, "codex" => :paused, "agy:gemini" => :paused, "agy:3p" => :paused}
              )
   end
 
-  test "Resolver enables Frontier tiers on Astra 6.3 / Neon / Opus, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
-    # Routine non-Frontier stays on standalone Gemini Helium Medium
+  test "Resolver enables Frontier tiers on Opus 5.6 / Astra 6.3 / Neon, caps when FrontierMode is off, and escalates cross-provider on retry >= 2" do
+    # Routine non-Frontier stays on standalone Gemini Helium Medium / Claude Sonnet 5.5
     assert {:ok, routine_gemini_delivery} =
              Resolver.resolve(%{"complexity" => "routine", "risk" => "low"}, :delivery, "CR-7",
                frontier_enabled: false,
@@ -62,6 +75,16 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert routine_gemini_delivery.tier == 0
     assert routine_gemini_delivery.model == "gemini-helium-medium"
     assert routine_gemini_delivery.settings_json == nil
+
+    assert {:ok, routine_claude_delivery} =
+             Resolver.resolve(%{"complexity" => "routine", "risk" => "low"}, :delivery, "CR-7",
+               frontier_enabled: false,
+               pinned_pool: "claude"
+             )
+
+    assert routine_claude_delivery.tier == 0
+    assert routine_claude_delivery.model == "claude-sonnet-5-5"
+    assert routine_claude_delivery.effort == "low"
 
     # Standard work defaults to tier_2 when Frontier is enabled (pinned pools check exact tier_2 models)
     assert {:ok, std_gemini_delivery} =
@@ -77,6 +100,13 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert Catalog.family_of(std_gemini_delivery.model, :agy) == :gemini
     assert Catalog.family_of(routine_gemini_delivery.model, :agy) == :gemini
 
+    assert {:ok, std_claude_delivery} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "claude")
+
+    assert std_claude_delivery.tier == 2
+    assert std_claude_delivery.model == "claude-opus-5-6"
+    assert std_claude_delivery.effort == "high"
+
     assert {:ok, std_codex_delivery} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-8", pinned_pool: "codex")
 
@@ -84,25 +114,39 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert std_codex_delivery.model == "gpt-6.3-astra"
     assert std_codex_delivery.effort == "high"
 
-    # Cross-family code review for Gemini PR weights to Codex gpt-6.3-astra (high)
-    assert {:ok, std_astra_review} =
+    # Cross-family code review for Gemini PR prefers direct Claude Opus 5.6 (high)
+    assert {:ok, std_opus_review} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
                previous_family: :gemini,
                exclude_families: [:gemini]
              )
 
+    assert std_opus_review.tier == 2
+    assert std_opus_review.pool_id == "claude"
+    assert std_opus_review.model == "claude-opus-5-6"
+    assert std_opus_review.effort == "high"
+
+    # When Claude is excluded, review falls to Codex gpt-6.3-astra
+    assert {:ok, std_astra_review} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
+               previous_family: :claude,
+               exclude_families: [:gemini, :claude]
+             )
+
     assert std_astra_review.tier == 2
     assert std_astra_review.model == "gpt-6.3-astra"
 
-    # When Codex is excluded, review falls to Opus
-    assert {:ok, std_opus_review} =
+    # When direct Claude is paused, Claude-family review falls back to agy:3p Opus 5.5
+    assert {:ok, agy_3p_opus_review} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :reviewer, "CR-8",
                previous_family: :openai,
-               exclude_families: [:gemini, :openai]
+               exclude_families: [:gemini, :openai],
+               pool_states: %{"claude" => :paused, "agy:3p" => :ok}
              )
 
-    assert std_opus_review.tier == 2
-    assert std_opus_review.model == "claude-opus-5-5-medium"
+    assert agy_3p_opus_review.tier == 2
+    assert agy_3p_opus_review.pool_id == "agy:3p"
+    assert agy_3p_opus_review.model == "claude-opus-5-5-medium"
 
     assert {:ok, default_uncapped} =
              Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9")
@@ -141,6 +185,26 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert max_frontier_gemini.settings_json == %{
              "orchestrator" => %{"planner" => "gemini-4-neon-xhigh", "executor" => "gemini-helium-xhigh"}
            }
+
+    assert {:ok, std_non_frontier_claude} =
+             Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",
+               frontier_enabled: false,
+               pinned_pool: "claude"
+             )
+
+    assert std_non_frontier_claude.tier == 1
+    assert std_non_frontier_claude.model == "claude-opus-5-6"
+    assert std_non_frontier_claude.effort == "medium"
+
+    assert {:ok, max_frontier_claude} =
+             Resolver.resolve(%{"complexity" => "exceptional", "risk" => "high"}, :delivery, "CR-9",
+               frontier_enabled: true,
+               pinned_pool: "claude"
+             )
+
+    assert max_frontier_claude.tier == 3
+    assert max_frontier_claude.model == "claude-opus-5-6"
+    assert max_frontier_claude.effort == "xhigh"
 
     assert {:ok, std_non_frontier_codex} =
              Resolver.resolve(%{"complexity" => "standard", "risk" => "normal"}, :delivery, "CR-9",
@@ -307,11 +371,18 @@ defmodule CrescendoMaster.RoutingReviewCouncilTest do
     assert String.contains?(Council.format_markdown_summary(res), "Crescendo Council Scorecard")
   end
 
-  test "Throttle evaluates 4 pools independently" do
+  test "Throttle evaluates 4 pools independently and respects optional daily budget caps" do
     now = DateTime.utc_now()
     cooldowns = %{"claude" => DateTime.add(now, 120, :second)}
     eval = Throttle.evaluate(%{}, %{"claude" => 0}, cooldowns, now: now)
     assert eval.pool_states["claude"] == :paused
     assert eval.pool_states["agy:gemini"] == :ok
+
+    # Unlimited by default for subscription plans unless daily_budget_usd is explicitly configured
+    high_spend = Throttle.evaluate(%{}, %{"claude" => 50_000_000}, %{}, now: now)
+    assert high_spend.pool_states["claude"] == :ok
+
+    capped = Throttle.evaluate(%{}, %{"claude" => 20_000_000}, %{}, now: now, pool_rules: %{"claude" => %{daily_budget_usd: 15.0}})
+    assert capped.pool_states["claude"] == :paused
   end
 end

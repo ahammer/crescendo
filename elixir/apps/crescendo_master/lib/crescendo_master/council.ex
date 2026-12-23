@@ -18,8 +18,8 @@ defmodule CrescendoMaster.Council do
 
   @default_panelists [
     %{provider: :agy, model: "gemini-pro-orchestrator-neon", effort: "high", settings_json: @default_gemini_settings},
-    %{provider: :agy, model: "claude-opus-5-5-medium", effort: "medium"},
-    %{provider: :codex, model: "gpt-6.2-sol", effort: "high"}
+    %{provider: :claude, model: "claude-opus-5-6", effort: "high"},
+    %{provider: :codex, model: "gpt-6.3-astra", effort: "high"}
   ]
 
   @default_chair %{provider: :agy, model: "gemini-pro-orchestrator-neon", effort: "high", settings_json: @default_gemini_settings}

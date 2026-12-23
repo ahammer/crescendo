@@ -8,6 +8,8 @@ defmodule CrescendoMaster.Reviewer do
   alias CrescendoMaster.Cluster.FanOut
   alias CrescendoMaster.Schema.WorkItem
 
+  @max_diff_chars 120_000
+
   @review_schema %{
     "type" => "object",
     "additionalProperties" => false,
@@ -67,6 +69,15 @@ defmodule CrescendoMaster.Reviewer do
   defp build_review_prompt(%WorkItem{} = item, matrix_res, diff_text) do
     matrix_md = if matrix_res && matrix_res.results != [], do: FanOut.format_markdown(matrix_res), else: "No OS matrix configured."
     delivery_summary = get_in(item.metadata || %{}, ["last_delivery_summary"]) || "(not recorded)"
+    raw_diff = diff_text || "(no diff captured)"
+    total_chars = String.length(raw_diff)
+    truncated? = total_chars > @max_diff_chars
+    shown_diff = String.slice(raw_diff, 0, @max_diff_chars)
+
+    diff_heading =
+      if truncated?,
+        do: "## Diff (first #{@max_diff_chars} of #{total_chars} chars; inspect omitted files directly in read-only workspace if needed)",
+        else: "## Diff (#{total_chars} chars)"
 
     """
     You are an independent cross-provider code reviewer for Crescendo v2.
@@ -75,7 +86,7 @@ defmodule CrescendoMaster.Reviewer do
 
     ## Reviewer Execution Budget (STRICT)
     - Do NOT run shell, `cargo`, `mix`, build, lint, or test commands. The Cross-Platform Verification Matrix and Delivery Agent Report below contain the executed CI and focused test evidence.
-    - Review directly from the supplied diff, acceptance criteria, delivery report, and verification matrix. Only perform at most 3 targeted read-only file reads if a diff hunk needs surrounding context, then emit your JSON verdict immediately.
+    - Review directly from the supplied diff, acceptance criteria, delivery report, and verification matrix. Only perform at most 5 targeted read-only file reads if a diff hunk needs surrounding context or was truncated, then emit your JSON verdict immediately.
 
     ## Work Item: #{item.key} — #{item.title}
     Author: #{item.author_provider || "unknown"} / #{item.author_model || "unknown"}
@@ -92,9 +103,9 @@ defmodule CrescendoMaster.Reviewer do
     ## Delivery Agent Report (focused tests & summary)
     #{String.slice(to_string(delivery_summary), 0, 4_000)}
 
-    ## Diff (truncated to 40KB)
+    #{diff_heading}
     ```diff
-    #{String.slice(diff_text || "(no diff captured)", 0, 40_000)}
+    #{shown_diff}
     ```
     """
   end

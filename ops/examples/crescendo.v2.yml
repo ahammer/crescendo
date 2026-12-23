@@ -34,7 +34,8 @@ providers:
   claude:
     enabled: true
     command: claude
-    daily_budget_usd: 15   # Strictly reserved for cross-provider reviews, council & escalations
+    # Optional daily API-equivalent USD cap (omit for flat-rate Max subscriptions):
+    # daily_budget_usd: 50
   codex:
     enabled: true
     command: codex
@@ -57,6 +58,9 @@ projects:
     weight: 1
     autopilot_merge: false
     auto_promote_min_score: 4.0
+    delivery:
+      timeout_ms: 1800000          # 30m default worker turn timeout
+      complex_timeout_ms: 3600000  # 60m for complex/exceptional/GPU/perf/rendering work
     verification:
       matrix:
         - {platform: linux, command: "cd elixir && mix test"}

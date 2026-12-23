@@ -4,9 +4,9 @@ defmodule CrescendoMaster.Routing.Resolver do
 
   1. Maps `(complexity, risk)` + deterministic `gain` (`0.0..2.0`) -> target capability tier (`0..3`).
   2. Gates `tier_3` behind unified `FrontierMode` (enabled by default; visibly capping to `tier_2` when off).
-  3. Selects provider pool respecting strict `$20` plan protection (`claude` & `codex` NEVER take
-     `:delivery` or `:delivery_spillover`), spilling over `agy:gemini -> agy:3p` when `agy:gemini`
-     dips below its soft threshold, and switching model family on stuck retries (`attempt >= 2`).
+  3. Splits `:delivery` across healthy primary weighted pools (`claude`, `codex`, `agy:gemini`),
+     spilling over to `agy:3p` when primary pools dip below soft thresholds, and switching
+     model family on stuck retries (`attempt >= 2`).
   """
 
   alias CrescendoMaster.Routing.Catalog

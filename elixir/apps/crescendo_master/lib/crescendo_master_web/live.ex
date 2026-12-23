@@ -872,10 +872,10 @@ defmodule CrescendoMasterWeb.DashboardLive do
   defp meter_class(pct) when pct < 25, do: "warn"
   defp meter_class(_), do: ""
 
-  defp pool_label("agy:gemini"), do: "AGY Gemini ($200 Primary)"
+  defp pool_label("agy:gemini"), do: "AGY Gemini (Primary)"
   defp pool_label("agy:3p"), do: "AGY 3p Claude (Spillover)"
-  defp pool_label("claude"), do: "Claude Direct ($20 Reserved)"
-  defp pool_label("codex"), do: "Codex Direct ($20 Reserved)"
+  defp pool_label("claude"), do: "Claude Direct (Opus 5.6 Primary)"
+  defp pool_label("codex"), do: "Codex Direct (Astra 6.3 Primary)"
   defp pool_label(other), do: other
 end
 

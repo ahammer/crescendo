@@ -146,6 +146,7 @@ defmodule CrescendoMaster.AutopilotRunner do
             {:ok, out}
 
           {:ok, %{status: status, error: err}, _} ->
+            if status == :rate_limited, do: safe_record_rate_limit(route.pool_id)
             {:error, {:autopilot_turn_failed, route.provider, status, err}}
 
           {:error, reason} ->
@@ -392,6 +393,12 @@ defmodule CrescendoMaster.AutopilotRunner do
 
   defp safe_record_spend(pool_id, micro) do
     QuotaProbe.record_spend(pool_id, micro)
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp safe_record_rate_limit(pool_id) do
+    QuotaProbe.record_rate_limit(pool_id)
   catch
     :exit, _ -> :ok
   end

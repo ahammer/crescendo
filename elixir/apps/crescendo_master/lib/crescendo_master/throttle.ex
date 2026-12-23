@@ -15,7 +15,7 @@ defmodule CrescendoMaster.Throttle do
   @default_pool_rules %{
     "agy:gemini" => %{soft_spillover_below_percent: 15.0, pause_below_percent: 3.0},
     "agy:3p" => %{soft_spillover_below_percent: 10.0, pause_below_percent: 3.0},
-    "claude" => %{soft_spillover_below_percent: 15.0, pause_below_percent: 5.0, daily_budget_usd: 15.0},
+    "claude" => %{soft_spillover_below_percent: 15.0, pause_below_percent: 5.0},
     "codex" => %{soft_spillover_below_percent: 15.0, pause_below_percent: 5.0}
   }
 
