@@ -902,7 +902,7 @@ defmodule CrescendoMaster.ReportCardRunner do
          * Do NOT propose serial single-variant micro-tests (e.g., one wrapped-edge variant per PR), repetitive error-message-only tweaks, or pure test-file splits unless directly unblocking a `red`/`yellow` criterion (batch related small fixes into one substantive change instead).
          * Limit pure measurement/investigation reports to at most 1 per cycle, and only when no actionable measured win is ready to implement.
        - COOLDOWN: do NOT re-propose any retired item listed in the Cooldown section unless you explicitly shrink/decompose its scope and explain why in `re_scoped_reason`.
-       - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size, 8), 25)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
+       - Stay in READ-ONLY mode: make at most #{min(max(cfg.batch_size * 2, 16), 25)} focused file reads/greps to verify file paths and symbols, do NOT edit files or re-run cargo/builds (the live probes already ran!), and return ONLY valid JSON matching the schema.
 
     ## Live Probe Results (freshly executed on `#{source_sha || "HEAD"}`)
     #{probes_md}
