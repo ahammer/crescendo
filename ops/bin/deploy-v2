@@ -137,8 +137,14 @@ projects:
 YAML
 fi
 
-echo "==> Installing systemd user service crescendo-v2.service..."
-cat > "$SYSTEMD_DIR/crescendo-v2.service" <<UNIT
+if [ -f /etc/systemd/system/crescendo-v2.service ]; then
+  echo "==> Restarting system service crescendo-v2.service..."
+  sudo systemctl daemon-reload
+  sudo systemctl enable crescendo-v2.service >/dev/null 2>&1 || true
+  sudo systemctl restart crescendo-v2.service
+else
+  echo "==> Installing systemd user service crescendo-v2.service..."
+  cat > "$SYSTEMD_DIR/crescendo-v2.service" <<UNIT
 [Unit]
 Description=Crescendo v2 Master Coordinator (Linux)
 After=network-online.target
@@ -155,9 +161,10 @@ RestartSec=5
 WantedBy=default.target
 UNIT
 
-systemctl --user daemon-reload
-systemctl --user enable crescendo-v2.service >/dev/null 2>&1 || true
-systemctl --user restart crescendo-v2.service
+  systemctl --user daemon-reload
+  systemctl --user enable crescendo-v2.service >/dev/null 2>&1 || true
+  systemctl --user restart crescendo-v2.service
+fi
 
 echo "==> Waiting for http://127.0.0.1:4280/api/v1/state..."
 for _ in $(seq 1 30); do
