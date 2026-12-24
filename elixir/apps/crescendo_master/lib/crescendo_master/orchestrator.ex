@@ -468,7 +468,8 @@ defmodule CrescendoMaster.Orchestrator do
                frontier_enabled: frontier?,
                pool_states: quota_status.pool_states,
                attempt: next_attempt,
-               previous_family: prev_family
+               previous_family: prev_family,
+               delivery_weights: configured_delivery_weights()
              ),
            {:ok, node} <-
              Governor.acquire(
@@ -1190,6 +1191,13 @@ defmodule CrescendoMaster.Orchestrator do
 
   defp parse_timeout_ms(v, _default) when is_integer(v) and v >= 60_000, do: v
   defp parse_timeout_ms(_, default), do: default
+
+  defp configured_delivery_weights do
+    case Application.get_env(:crescendo_master, :service_config) do
+      %{routing: %{delivery_weights: %{} = w}} when map_size(w) > 0 -> w
+      _ -> Catalog.delivery_weights()
+    end
+  end
 
   defp reconcile_orphaned_in_progress do
     Board.list_work_items(state: "in_progress", limit: 100)

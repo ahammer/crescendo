@@ -42,6 +42,13 @@ providers:
     pools:
       default: {pause_below_percent: 5}
 
+# Optional delivery traffic weights across healthy primary pools (defaults to 34/33/33)
+# routing:
+#   delivery_weights:
+#     claude: 75
+#     "agy:gemini": 25
+#     codex: 0
+
 # Optional per-node quiet acceptance window (does not restrict macOS/Windows nodes)
 quiet_windows:
   linux-main:

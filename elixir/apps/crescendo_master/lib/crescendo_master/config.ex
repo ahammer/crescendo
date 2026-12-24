@@ -19,6 +19,7 @@ defmodule CrescendoMaster.Config do
           },
           providers: map(),
           pool_rules: map(),
+          routing: %{delivery_weights: map() | nil},
           quiet_windows: map(),
           hygiene: map(),
           projects: [map()]
@@ -51,6 +52,7 @@ defmodule CrescendoMaster.Config do
          cluster: parse_cluster(cluster_raw, raw, base_dir, state_root),
          providers: providers,
          pool_rules: extract_pool_rules(providers),
+         routing: %{delivery_weights: parse_delivery_weights(get_in(raw, ["routing", "delivery_weights"]))},
          quiet_windows: Map.get(raw, "quiet_windows", %{}),
          hygiene: parse_hygiene(Map.get(raw, "hygiene", %{})),
          projects: projects
@@ -182,6 +184,17 @@ defmodule CrescendoMaster.Config do
 
   defp maybe_put(map, _k, nil), do: map
   defp maybe_put(map, k, v), do: Map.put(map, k, v / 1)
+
+  defp parse_delivery_weights(weights) when is_map(weights) and map_size(weights) > 0 do
+    parsed =
+      Enum.reduce(weights, %{}, fn {k, v}, acc ->
+        if is_integer(v) and v >= 0, do: Map.put(acc, to_string(k), v), else: acc
+      end)
+
+    if map_size(parsed) > 0, do: parsed, else: nil
+  end
+
+  defp parse_delivery_weights(_), do: nil
 
   defp resolve_path(base_dir, path) when is_binary(path) do
     expanded = Path.expand(path)
